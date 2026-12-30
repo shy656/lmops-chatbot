@@ -20,17 +20,23 @@ class Router:
         """注册路由"""
         bp = Blueprint("llmops", __name__, url_prefix="")
 
-        # 页面 + 健康检查
+        # 页面 + 健康检查 + 前端资源
         bp.add_url_rule("/", view_func=self.app_handler.index)
         bp.add_url_rule("/ping", view_func=self.app_handler.ping)
+        bp.add_url_rule("/favicon.svg", view_func=self.app_handler.favicon)
+        bp.add_url_rule("/assets/<path:filename>", view_func=self.app_handler.asset)
 
         # 鉴权
+        bp.add_url_rule("/auth/config", view_func=self.auth_handler.config)
         bp.add_url_rule("/auth/register", view_func=self.auth_handler.register, methods=["POST"])
         bp.add_url_rule("/auth/login", view_func=self.auth_handler.login, methods=["POST"])
         bp.add_url_rule("/auth/me", view_func=self.auth_handler.me)
+        bp.add_url_rule("/auth/password", view_func=self.auth_handler.change_password, methods=["PUT"])
 
         # 用户管理（仅管理员）
         bp.add_url_rule("/admin/users", view_func=role_required("admin")(self.data_handler.list_users))
+        bp.add_url_rule("/admin/users", view_func=role_required("admin")(self.data_handler.create_user), methods=["POST"])
+        bp.add_url_rule("/admin/users/<int:user_id>", view_func=role_required("admin")(self.data_handler.update_user), methods=["PUT"])
         bp.add_url_rule("/admin/users/<int:user_id>", view_func=role_required("admin")(self.data_handler.delete_user), methods=["DELETE"])
 
         # 聊天
@@ -63,15 +69,23 @@ class Router:
         bp.add_url_rule("/plugin-store/<plugin_id>/config", view_func=self.data_handler.save_plugin_config, methods=["POST"])
         bp.add_url_rule("/plugin-store/<plugin_id>", view_func=self.data_handler.uninstall_plugin, methods=["DELETE"])
 
-        # 配置（仅管理员）
+        # 配置（平台默认仅管理员可改；个人偏好每个用户只改自己的）
         bp.add_url_rule("/config", view_func=role_required("admin")(self.data_handler.get_config))
         bp.add_url_rule("/config", view_func=role_required("admin")(self.data_handler.update_config), methods=["PUT"])
+        bp.add_url_rule("/settings/me", view_func=self.data_handler.get_my_settings)
+        bp.add_url_rule("/settings/me", view_func=self.data_handler.update_my_settings, methods=["PUT"])
+        bp.add_url_rule("/settings/me", view_func=self.data_handler.reset_my_settings, methods=["DELETE"])
 
         # 审计日志：管理员可看全部并按用户筛选；登录用户可看自己的记录
         bp.add_url_rule("/audit-logs", view_func=role_required("admin")(self.data_handler.list_audit_logs))
         bp.add_url_rule("/audit-logs/me", view_func=self.data_handler.list_my_audit_logs)
         bp.add_url_rule("/audit-logs/<int:log_id>", view_func=self.data_handler.delete_audit_log, methods=["DELETE"])
         bp.add_url_rule("/audit-logs/cleanup", view_func=role_required("admin")(self.data_handler.cleanup_audit_logs), methods=["POST"])
+
+        # 用户自己的 API Key（BYOK）
+        bp.add_url_rule("/api-keys", view_func=self.data_handler.list_api_keys)
+        bp.add_url_rule("/api-keys/<provider>", view_func=self.data_handler.set_api_key, methods=["PUT"])
+        bp.add_url_rule("/api-keys/<provider>", view_func=self.data_handler.delete_api_key, methods=["DELETE"])
 
         # Token 用量与成本：登录用户看自己的；管理员看全站并按用户拆分
         bp.add_url_rule("/usage/me", view_func=self.data_handler.get_my_usage)

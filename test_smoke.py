@@ -289,7 +289,8 @@ class _BoomGraph:
 
 svc2 = ChatService.__new__(ChatService)
 svc2.settings = SimpleNamespace(deepseek_api_key="test-key", deepseek_model="test-model")
-svc2._build_graph = lambda trace=None, usage=None: _BoomGraph()
+svc2._build_graph = lambda *a, **k: _BoomGraph()
+svc2.llm_factory = SimpleNamespace(for_user=lambda user_id: None)
 before_fail = client.get("/audit-logs/me?limit=1", headers=hb).get_json()["total"]
 try:
     svc2.chat(bob_id, "会失败的提问")
@@ -436,9 +437,17 @@ class CountingTool:
         return "ok"
 
 
+class StubLLMFactory:
+    def __init__(self, llm):
+        self.llm = llm
+
+    def for_user(self, user_id):
+        return self.llm
+
+
 def make_chat_service(llm, tools):
     svc = ChatService(
-        llm=llm,
+        llm_factory=StubLLMFactory(llm),
         settings=SimpleNamespace(deepseek_max_tokens=2048),
         rag_service=SimpleNamespace(
             retrieve_memories=lambda *a, **k: [],
@@ -457,7 +466,7 @@ old_max = storage.get_setting("max_tokens", "4096")
 storage.set_setting("temperature", "0.3")
 storage.set_setting("max_tokens", "321")
 try:
-    svc_cfg._build_graph()
+    svc_cfg._build_graph(llm)
 finally:
     storage.set_setting("temperature", old_temp)
     storage.set_setting("max_tokens", old_max)
@@ -498,7 +507,7 @@ storage.set_setting("max_tokens", "60")
 try:
     real_llm = ChatDeepSeek(model="deepseek-chat", api_key="test-key", base_url="http://127.0.0.1:9")
     svc_real = ChatService(
-        llm=real_llm,
+        llm_factory=StubLLMFactory(real_llm),
         settings=SimpleNamespace(deepseek_api_key="test-key", deepseek_max_tokens=2048, deepseek_model="deepseek-chat"),
         rag_service=SimpleNamespace(
             retrieve_memories=lambda *a, **k: [],
@@ -564,7 +573,7 @@ state_base = {
 # 未知工具：不崩溃，生成错误 ToolMessage 让模型继续答
 llm_unknown = FakeGraphLLM(tool_name="no_such_tool", final_text="降级回答")
 svc_unknown = make_chat_service(llm_unknown, [CountingTool("echo")])
-result = svc_unknown._build_graph().invoke(dict(state_base))
+result = svc_unknown._build_graph(llm_unknown).invoke(dict(state_base))
 tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
 check("调用不存在的工具不会崩溃且返回错误 ToolMessage",
       result["messages"][-1].content == "降级回答"
@@ -574,7 +583,7 @@ check("调用不存在的工具不会崩溃且返回错误 ToolMessage",
 # 工具抛异常：隔离成错误文本，请求不中断
 llm_boom = FakeGraphLLM(tool_name="boom", final_text="工具失败也能答")
 svc_boom = make_chat_service(llm_boom, [CountingTool("boom", error="工具炸了")])
-result = svc_boom._build_graph().invoke(dict(state_base))
+result = svc_boom._build_graph(llm_boom).invoke(dict(state_base))
 tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
 check("工具抛异常被隔离成 ToolMessage 错误文本，模型仍能作答",
       result["messages"][-1].content == "工具失败也能答"
@@ -586,7 +595,7 @@ echo = CountingTool("echo")
 llm_loop = FakeGraphLLM(tool_name="echo", final_text="已达上限，直接回答", always_tool=True)
 svc_loop = make_chat_service(llm_loop, [echo])
 trace = []
-result = svc_loop._build_graph(trace).invoke(dict(state_base))
+result = svc_loop._build_graph(llm_loop, trace).invoke(dict(state_base))
 check(f"工具最多执行 {cs_mod.MAX_TOOL_ROUNDS} 轮后强制模型直接作答",
       echo.calls == cs_mod.MAX_TOOL_ROUNDS
       and result["messages"][-1].content == "已达上限，直接回答"

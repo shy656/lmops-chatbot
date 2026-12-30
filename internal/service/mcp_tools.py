@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
@@ -41,6 +42,10 @@ class McpToolProvider:
     def start(self):
         """启动后台事件循环并加载所有 MCP 工具（应用启动时调一次）。"""
         if self._thread is not None:
+            return
+        if os.getenv("ENABLE_MCP", "1") == "0":
+            self._error = "已通过 ENABLE_MCP=0 禁用"
+            logger.info("MCP 工具已禁用（ENABLE_MCP=0）")
             return
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)

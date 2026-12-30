@@ -10,7 +10,9 @@ from injector import inject
 from langgraph.errors import GraphRecursionError
 
 from internal.schema import ChatRequest
-from internal.service import ChatService, ModerationService, storage
+from internal.service import ChatService, MissingApiKeyError, ModerationService, storage
+from internal.service.config_service import runtime_limit
+from internal.service.rate_limit import limiter
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,9 @@ class ChatHandler:
         denied = self._check_session(req)
         if denied:
             return denied
+        limited = self._rate_limit()
+        if limited:
+            return limited
         block = self.moderation_service.check_input(req.message, request.user_id)
         if block:
             return jsonify({"error": block}), 400
@@ -39,6 +44,8 @@ class ChatHandler:
         except GraphRecursionError:
             logger.warning("Agent 达到最大递归步数，已中止（user_id=%s）", request.user_id)
             return jsonify({"error": "工具调用轮数过多，已中止本次回答"}), 500
+        except MissingApiKeyError as e:
+            return jsonify({"error": str(e)}), 400
         except RuntimeError as e:
             return jsonify({"error": str(e)}), 500
         except openai.APIStatusError as e:
@@ -58,6 +65,9 @@ class ChatHandler:
         denied = self._check_session(req)
         if denied:
             return denied
+        limited = self._rate_limit()
+        if limited:
+            return limited
         block = self.moderation_service.check_input(req.message, request.user_id)
         if block:
             return jsonify({"error": block}), 400
@@ -77,6 +87,8 @@ class ChatHandler:
             except GraphRecursionError:
                 logger.warning("流式聊天达到最大递归步数，已中止（user_id=%s）", user_id)
                 yield f"data: {json.dumps({'error': '工具调用轮数过多，已中止本次回答'}, ensure_ascii=False)}\n\n"
+            except MissingApiKeyError as e:
+                yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
             except RuntimeError as e:
                 yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
             except openai.APIStatusError as e:
@@ -101,6 +113,19 @@ class ChatHandler:
         if not storage.owns_conversation(req.session_id, request.user_id):
             return jsonify({"error": "会话不存在"}), 404
         return None
+
+    @staticmethod
+    def _rate_limit():
+        """按用户限制对话频率（默认每分钟），超限返回 429 + Retry-After。"""
+        allowed, retry = limiter.hit(
+            f"chat:{request.user_id}", runtime_limit("chat_limit_per_minute"), 60
+        )
+        if allowed:
+            return None
+        resp = jsonify({"error": f"对话过于频繁，请 {retry} 秒后再试"})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(retry)
+        return resp
 
     @staticmethod
     def _parse():

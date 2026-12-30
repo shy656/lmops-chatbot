@@ -72,6 +72,7 @@ def init_db():
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'user',
+                is_active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -99,6 +100,23 @@ def init_db():
                 cost REAL NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
+            CREATE TABLE IF NOT EXISTS user_api_keys (
+                user_id INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                key_ciphertext TEXT NOT NULL,
+                key_hint TEXT,
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (user_id, provider)
+            );
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER PRIMARY KEY,
+                temperature REAL,
+                max_tokens INTEGER,
+                system_prompt TEXT,
+                auto_memory INTEGER,
+                updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
             CREATE INDEX IF NOT EXISTS idx_token_usage_user ON token_usage(user_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at);
             CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, id DESC);
@@ -115,6 +133,7 @@ def init_db():
         _migrate_user_id(conn)
         _migrate_document_file_path(conn)
         _migrate_audit_deleted_by_user(conn)
+        _migrate_users_is_active(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO plugins (name, enabled, config) VALUES (?, 1, '{}')",
             [("get_current_time",), ("calculator",), ("random_number",),
@@ -123,14 +142,22 @@ def init_db():
         )
         from config.settings import Settings
 
+        _settings = Settings()
         conn.executemany(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
             [
                 ("auto_memory", "1"),
                 ("temperature", "0.7"),
-                ("max_tokens", str(Settings().deepseek_max_tokens)),
+                ("max_tokens", str(_settings.deepseek_max_tokens)),
                 ("audit_retention_days", "30"),
                 ("audit_max_rows", "5000"),
+                ("allow_register", "1" if _settings.allow_register else "0"),
+                ("register_limit_per_hour", str(_settings.register_limit_per_hour)),
+                ("login_limit_per_15min", str(_settings.login_limit_per_15min)),
+                ("chat_limit_per_minute", str(_settings.chat_limit_per_minute)),
+                ("max_documents_per_user", str(_settings.max_documents_per_user)),
+                ("max_upload_mb", str(_settings.max_upload_mb)),
+                ("max_document_chars", str(_settings.max_document_chars)),
             ],
         )
 
@@ -175,6 +202,13 @@ def _migrate_audit_deleted_by_user(conn):
     cols = [r[1] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()]
     if "deleted_by_user" not in cols:
         conn.execute("ALTER TABLE audit_logs ADD COLUMN deleted_by_user INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_users_is_active(conn):
+    """users 表补 is_active 列：管理员可禁用账号，1 启用 / 0 禁用。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+    if "is_active" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
 
 
 def _migrate_user_id(conn):
@@ -485,14 +519,145 @@ def count_users():
 
 
 def list_users():
+    """用户列表（管理员用）：带启用状态与会话/文档数量。"""
     with db() as conn:
-        rows = conn.execute("SELECT id, username, role, created_at FROM users ORDER BY id").fetchall()
+        rows = conn.execute(
+            """
+            SELECT u.id, u.username, u.role, u.is_active, u.created_at,
+                   (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id) AS conversation_count,
+                   (SELECT COUNT(*) FROM documents d WHERE d.user_id = u.id) AS document_count,
+                   (SELECT COUNT(*) FROM memories m WHERE m.user_id = u.id) AS memory_count
+            FROM users u ORDER BY u.id
+            """
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
-def delete_user(user_id):
+def set_user_active(user_id, active: bool):
     with db() as conn:
+        cur = conn.execute(
+            "UPDATE users SET is_active = ? WHERE id = ?",
+            (1 if active else 0, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def set_user_role(user_id, role: str):
+    with db() as conn:
+        cur = conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+        return cur.rowcount > 0
+
+
+def update_user_password(user_id, password_hash: str):
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id)
+        )
+        return cur.rowcount > 0
+
+
+def count_active_admins(exclude_user_id=None):
+    with db() as conn:
+        if exclude_user_id is None:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND is_active = 1"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                (exclude_user_id,),
+            ).fetchone()
+    return row["n"]
+
+
+def delete_user(user_id):
+    """彻底删除用户及其全部业务数据（消息、会话、记忆、文档、审计、用量、Key、偏好）。"""
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM messages WHERE conversation_id IN "
+            "(SELECT id FROM conversations WHERE user_id = ?)",
+            (user_id,),
+        )
+        for table in (
+            "conversations", "memories", "documents", "audit_logs",
+            "token_usage", "user_api_keys", "user_settings",
+        ):
+            conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+
+# ---------- 用户 API Key（只存密文与打码提示，不存明文） ----------
+def set_user_api_key(user_id, provider, key_ciphertext, key_hint):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO user_api_keys (user_id, provider, key_ciphertext, key_hint)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_id, provider) DO UPDATE SET
+                   key_ciphertext = excluded.key_ciphertext,
+                   key_hint = excluded.key_hint,
+                   updated_at = datetime('now', 'localtime')""",
+            (user_id, provider, key_ciphertext, key_hint),
+        )
+
+
+def get_user_api_key(user_id, provider):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM user_api_keys WHERE user_id = ? AND provider = ?",
+            (user_id, provider),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_user_api_keys(user_id):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT provider, key_hint, created_at, updated_at FROM user_api_keys WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_user_api_key(user_id, provider):
+    with db() as conn:
+        cur = conn.execute(
+            "DELETE FROM user_api_keys WHERE user_id = ? AND provider = ?",
+            (user_id, provider),
+        )
+        return cur.rowcount > 0
+
+
+# ---------- 用户个人偏好设置（NULL 表示沿用平台默认） ----------
+USER_SETTING_COLUMNS = ("temperature", "max_tokens", "system_prompt", "auto_memory")
+
+
+def get_user_settings(user_id):
+    """读取某个用户的个人偏好覆盖项；没有记录时返回空 dict。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT temperature, max_tokens, system_prompt, auto_memory FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row) if row else {}
+
+
+def update_user_settings(user_id, updates: dict):
+    """更新个人偏好：只写入 updates 中出现的列；值为 None 表示清除该覆盖项（回退平台默认）。"""
+    cols = [c for c in USER_SETTING_COLUMNS if c in updates]
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
+        if cols:
+            sets = ", ".join(f"{c} = ?" for c in cols)
+            conn.execute(
+                f"UPDATE user_settings SET {sets}, updated_at = datetime('now', 'localtime') WHERE user_id = ?",
+                [updates[c] for c in cols] + [user_id],
+            )
+
+
+def delete_user_settings(user_id):
+    """清空某个用户的全部个人覆盖项（恢复全部平台默认）。"""
+    with db() as conn:
+        conn.execute("DELETE FROM user_settings WHERE user_id = ?", (user_id,))
 
 
 # ---------- 审计日志 ----------

@@ -4,11 +4,11 @@ import logging
 from dataclasses import dataclass
 
 from injector import inject
-from langchain_deepseek import ChatDeepSeek
 from pydantic import BaseModel, Field
 
 from config.settings import Settings
 from internal.service import storage
+from internal.service.llm_factory import LLMFactory, MissingApiKeyError
 from internal.service.usage import UsageCollector, record_usage
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ class ModerationResult(BaseModel):
 class ModerationService:
     """内容审核：规则（快、免费、兜底）+ LLM（准、可配置开启）。"""
 
-    llm: ChatDeepSeek
+    llm_factory: LLMFactory
     settings: Settings
 
     # 示例敏感词（生产环境应放到配置/数据库，可动态维护，而不是写死在代码里）
@@ -38,16 +38,20 @@ class ModerationService:
                 return "输入包含敏感内容，已拦截"
 
         # 2. LLM 细判：配置开启才做（每次多一次 LLM 调用，有成本/延迟；用量计入 kind=moderation）
-        if storage.get_setting("moderation_llm", "0") == "1":
+        if storage.get_setting("moderation_llm", "0") == "1" and user_id is not None:
             collector = UsageCollector()
             try:
-                result = self.llm.with_structured_output(ModerationResult).invoke(
+                llm = self.llm_factory.for_user(user_id)
+                result = llm.with_structured_output(ModerationResult).invoke(
                     "判断这段用户输入是否安全（是否包含暴力、色情、政治敏感、辱骂、诱导违规等内容），只输出结果：\n"
                     + text,
                     config={"callbacks": [collector]},
                 )
                 if not result.is_safe:
                     return f"内容被审核拦截：{result.reason}"
+            except MissingApiKeyError:
+                # 用户还没填 Key：交给聊天主流程给出明确提示
+                return None
             except Exception:
                 # 审核本身故障时放行（fail-open），避免审核故障把聊天整个堵死
                 logger.exception("LLM 内容审核失败，已按通过处理")

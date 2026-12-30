@@ -118,7 +118,10 @@ logoutBtn.addEventListener('click', () => logout());
 // ---------- 通用请求 ----------
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
-  if (token) headers['Authorization'] = 'Bearer ' + token;
+  if (token) {
+    headers['Authorization'] = 'Bearer ' + token;
+    headers['X-Auth-Token'] = token;
+  }
   const resp = await fetch(path, { ...options, headers });
   if (resp.status === 401) {
     logout('登录已过期，请重新登录');

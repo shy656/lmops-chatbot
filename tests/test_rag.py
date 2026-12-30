@@ -21,7 +21,7 @@ class FakeStore:
             return all(FakeStore._match(meta, c) for c in where["$and"])
         return all(meta.get(k) == v for k, v in where.items())
 
-    def add_texts(self, texts, metadatas=None, ids=None):
+    def add_texts(self, texts, metadatas=None, ids=None, embeddings=None):
         texts, metadatas, ids = list(texts), list(metadatas or []), list(ids or [])
         self.added.append((texts, metadatas, ids))
         for i, meta in zip(ids, metadatas):
@@ -41,11 +41,23 @@ class FakeStore:
                 self.rows.pop(i, None)
 
 
+class FakeEmbeddings:
+    def embed_documents(self, texts):
+        return [[0.1, 0.2] for _ in texts]
+
+    def embed_query(self, text):
+        return [0.1, 0.2]
+
+
 def _new_rag():
-    settings = SimpleNamespace(zhipu_api_key="k", zhipu_embedding_model="m", zhipu_base_url="u")
+    settings = SimpleNamespace(
+        zhipu_api_key="k", zhipu_embedding_model="m", zhipu_base_url="u",
+        require_user_zhipu_key=False,
+    )
     rag = RagService(settings)
     rag._store = FakeStore()
     rag._memory_store = FakeStore()
+    rag._embeddings_for = lambda user_id: FakeEmbeddings()
     return rag
 
 
@@ -102,7 +114,7 @@ def test_build_messages_falls_back_to_keyword_search():
     storage.add_document(user_id, "员工手册", "公司年假为 15 天，病假需要提供证明。")
 
     svc = ChatService(
-        llm=None,
+        llm_factory=SimpleNamespace(for_user=lambda user_id: None),
         settings=SimpleNamespace(),
         rag_service=SimpleNamespace(
             retrieve_memories=lambda *a, **k: [],

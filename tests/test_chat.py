@@ -76,9 +76,19 @@ class CountingTool:
         return "ok"
 
 
+class StubLLMFactory:
+    """测试用工厂：无论哪个用户都返回同一个假模型。"""
+
+    def __init__(self, llm):
+        self.llm = llm
+
+    def for_user(self, user_id):
+        return self.llm
+
+
 def make_chat_service(llm, tools):
     svc = ChatService(
-        llm=llm,
+        llm_factory=StubLLMFactory(llm),
         settings=SimpleNamespace(deepseek_api_key="test-key", deepseek_max_tokens=2048, deepseek_model="deepseek-chat"),
         rag_service=SimpleNamespace(
             retrieve_memories=lambda *a, **k: [],
@@ -142,7 +152,7 @@ def test_max_tokens_and_temperature_reach_real_request(monkeypatch):
 
     real_llm = ChatDeepSeek(model="deepseek-chat", api_key="test-key", base_url="http://127.0.0.1:9")
     svc = ChatService(
-        llm=real_llm,
+        llm_factory=StubLLMFactory(real_llm),
         settings=SimpleNamespace(deepseek_api_key="test-key", deepseek_max_tokens=2048, deepseek_model="deepseek-chat"),
         rag_service=SimpleNamespace(
             retrieve_memories=lambda *a, **k: [],

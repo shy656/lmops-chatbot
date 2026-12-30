@@ -1,9 +1,9 @@
 """依赖注入模块：把配置与第三方客户端注册到 injector。"""
 
 from injector import Module, provider, singleton
-from langchain_deepseek import ChatDeepSeek
 
 from config.settings import Settings
+from internal.service.llm_factory import LLMFactory
 from internal.service.mcp_tools import McpToolProvider
 from internal.service.rag_service import RagService
 
@@ -18,13 +18,9 @@ class AppModule(Module):
 
     @singleton
     @provider
-    def provide_llm(self, settings: Settings) -> ChatDeepSeek:
-        # DeepSeek 走 OpenAI 兼容接口，用 LangChain 的 ChatDeepSeek（支持 bind_tools / with_structured_output）
-        return ChatDeepSeek(
-            model=settings.deepseek_model,
-            api_key=settings.deepseek_api_key or "MISSING_API_KEY",
-            base_url=settings.deepseek_base_url,
-        )
+    def provide_llm_factory(self, settings: Settings) -> LLMFactory:
+        # 不再全局共享一个 ChatDeepSeek：按请求用户取自己的 Key 构造客户端
+        return LLMFactory(settings)
 
     @singleton
     @provider

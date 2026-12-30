@@ -1,9 +1,11 @@
 """数据管理控制器：会话、长期记忆、知识库、插件开关、用户管理（按 user_id 隔离）。"""
 
 import json
+import logging
+import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-
 from uuid import uuid4
 
 from flask import jsonify, request
@@ -11,11 +13,14 @@ from injector import inject
 
 from config.settings import Settings
 from internal.schedule.audit_cleanup import cleanup_now
-from internal.service import plugin_catalog, storage
-from internal.service.config_service import ConfigService
+from internal.service import key_vault, plugin_catalog, storage
+from internal.service.auth_service import AuthService
+from internal.service.config_service import ConfigService, document_quotas
 from internal.service.loaders import ALLOWED_EXTENSIONS, UPLOAD_DIR, load_file_to_text
 from internal.service.rag_service import RagService
 from internal.service.usage import price_info
+
+logger = logging.getLogger(__name__)
 
 
 @inject
@@ -25,6 +30,7 @@ class DataHandler:
 
     rag_service: RagService
     config_service: ConfigService
+    auth_service: AuthService
     settings: Settings
 
     # ---------- 会话 ----------
@@ -86,12 +92,37 @@ class DataHandler:
             lambda: storage.count_documents(request.user_id),
         )
 
+    def _quota_exceeded(self, user_id: int):
+        """检查单用户文档数量配额；超限返回 (响应, 状态码)，否则返回 None。"""
+        limit = document_quotas()["max_documents_per_user"]
+        if limit and storage.count_documents(user_id) >= limit:
+            return jsonify({
+                "error": f"文档数量已达上限（{limit} 篇），请删除部分文档或联系管理员调整配额"
+            }), 403
+        return None
+
+    @staticmethod
+    def _content_too_long(content: str):
+        """检查单文档字符上限；超限返回 (响应, 状态码)，否则返回 None。"""
+        limit = document_quotas()["max_document_chars"]
+        if limit and len(content) > limit:
+            return jsonify({
+                "error": f"文档内容过长（{len(content)} 字符），单文档上限为 {limit} 字符"
+            }), 400
+        return None
+
     def add_document(self):
         data = request.get_json(force=True, silent=True) or {}
         title = (data.get("title") or "").strip() or "未命名文档"
         content = (data.get("content") or "").strip()
         if not content:
             return jsonify({"error": "content 不能为空"}), 400
+        exceeded = self._quota_exceeded(request.user_id)
+        if exceeded:
+            return exceeded
+        too_long = self._content_too_long(content)
+        if too_long:
+            return too_long
         doc_id = storage.add_document(request.user_id, title, content)
         self.rag_service.add_document(request.user_id, doc_id, title, content)
         return jsonify({"id": doc_id})
@@ -132,12 +163,15 @@ class DataHandler:
         new_content = (data.get("content") or "").strip()
         if not new_content:
             return jsonify({"error": "content 不能为空"}), 400
+        too_long = self._content_too_long(new_content)
+        if too_long:
+            return too_long
         storage.update_document(doc_id, request.user_id, new_title, new_content)
         self.rag_service.update_document(request.user_id, doc_id, new_title, new_content, old_title=doc["title"])
         return jsonify({"ok": True})
 
     def upload_document(self):
-        """上传文件：用加载器解析成文字后入库（SQLite + 向量库）。"""
+        """上传文件：用加载器解析成文字后入库（SQLite + 向量库），并校验配额。"""
         file = request.files.get("file")
         if not file or not file.filename:
             return jsonify({"error": "没有上传文件"}), 400
@@ -148,11 +182,22 @@ class DataHandler:
             allowed = "、".join(sorted(ALLOWED_EXTENSIONS))
             return jsonify({"error": f"不支持的文件类型，仅支持：{allowed}"}), 400
 
+        exceeded = self._quota_exceeded(request.user_id)
+        if exceeded:
+            return exceeded
+
         # 每个用户独立目录 + uuid 文件名：避免路径穿越、同名覆盖，也方便按用户清理
         user_dir = UPLOAD_DIR / str(request.user_id)
         user_dir.mkdir(parents=True, exist_ok=True)
         path = user_dir / f"{uuid4().hex}{ext}"
         file.save(str(path))
+
+        # 运行时上传大小上限（管理员可在设置页调整；Flask 另有一层 100MB 硬上限）
+        max_upload_mb = document_quotas()["max_upload_mb"]
+        size = path.stat().st_size
+        if size > max_upload_mb * 1024 * 1024:
+            path.unlink(missing_ok=True)
+            return jsonify({"error": f"上传文件过大，最大 {max_upload_mb}MB"}), 413
 
         try:
             text = load_file_to_text(path)
@@ -162,6 +207,10 @@ class DataHandler:
         if not text.strip():
             path.unlink(missing_ok=True)
             return jsonify({"error": "文件内容为空或无法解析"}), 400
+        too_long = self._content_too_long(text)
+        if too_long:
+            path.unlink(missing_ok=True)
+            return too_long
 
         doc_id = storage.add_document(request.user_id, filename, text, file_path=str(path))
         self.rag_service.add_document(request.user_id, doc_id, filename, text)
@@ -217,19 +266,115 @@ class DataHandler:
 
     def update_config(self):
         data = request.get_json(force=True, silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "请求体必须是 JSON 对象"}), 400
         try:
             self.config_service.update(data)
         except (ValueError, TypeError) as e:
             return jsonify({"error": str(e)}), 400
         return jsonify({"ok": True})
 
+    # ---------- 个人偏好设置（每个用户独立；未设置项沿用平台默认） ----------
+    def get_my_settings(self):
+        return jsonify(self.config_service.get_personal(request.user_id))
+
+    def update_my_settings(self):
+        data = request.get_json(force=True, silent=True) or {}
+        try:
+            self.config_service.update_personal(request.user_id, data)
+        except (ValueError, TypeError) as e:
+            return jsonify({"error": str(e)}), 400
+        return jsonify(self.config_service.get_personal(request.user_id))
+
+    def reset_my_settings(self):
+        self.config_service.reset_personal(request.user_id)
+        return jsonify(self.config_service.get_personal(request.user_id))
+
     # ---------- 用户管理（管理员） ----------
     def list_users(self):
         return jsonify(storage.list_users())
 
+    def create_user(self):
+        """管理员直接创建账号（可指定管理员/普通用户，不受公开注册开关影响）。"""
+        data = request.get_json(force=True, silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        role = (data.get("role") or "user").strip()
+        try:
+            user_id = self.auth_service.create_user(username, password, role)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        return jsonify({"id": user_id, "username": username, "role": role}), 201
+
+    def update_user(self, user_id):
+        """管理员编辑用户：启用/禁用、调整角色、重置密码；不能禁用/降级自己。"""
+        target = storage.get_user_by_id(user_id)
+        if not target:
+            return jsonify({"error": "用户不存在"}), 404
+        data = request.get_json(force=True, silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+
+        new_active = target.get("is_active", 1)
+        new_role = target["role"]
+        new_password_hash = None
+
+        # 先全量校验，再统一写入，避免半更新
+        if "is_active" in data:
+            if not isinstance(data["is_active"], bool):
+                return jsonify({"error": "is_active 需为布尔值"}), 400
+            new_active = 1 if data["is_active"] else 0
+            if user_id == request.user_id and not new_active:
+                return jsonify({"error": "不能禁用自己"}), 400
+        if "role" in data:
+            role = str(data["role"] or "").strip()
+            if role not in ("admin", "user"):
+                return jsonify({"error": "role 只能是 admin 或 user"}), 400
+            new_role = role
+            if user_id == request.user_id and role != target["role"]:
+                return jsonify({"error": "不能修改自己的角色"}), 400
+        if data.get("password"):
+            try:
+                self.auth_service.validate_password(data["password"])
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+            new_password_hash = self.auth_service.hash_password(data["password"])
+
+        losing_admin = target["role"] == "admin" and (new_role != "admin" or not new_active)
+        if losing_admin and storage.count_active_admins(exclude_user_id=user_id) < 1:
+            return jsonify({"error": "至少需要保留一个启用的管理员账号"}), 400
+
+        if new_active != target.get("is_active", 1):
+            storage.set_user_active(user_id, bool(new_active))
+        if new_role != target["role"]:
+            storage.set_user_role(user_id, new_role)
+        if new_password_hash:
+            storage.update_user_password(user_id, new_password_hash)
+        return jsonify({"ok": True, "user": {
+            "id": user_id,
+            "username": target["username"],
+            "role": new_role,
+            "is_active": bool(new_active),
+        }})
+
     def delete_user(self, user_id):
+        """彻底删除用户：会话/消息/记忆/文档/审计/用量/Key/偏好 + 上传文件 + 向量。"""
         if user_id == request.user_id:
             return jsonify({"error": "不能删除自己"}), 400
+        target = storage.get_user_by_id(user_id)
+        if not target:
+            return jsonify({"error": "用户不存在"}), 404
+        if not target.get("is_active", 1):
+            pass  # 禁用的账号同样允许删除
+        try:
+            self.rag_service.delete_user_vectors(user_id)
+        except Exception:
+            logger.exception("删除用户向量失败（user_id=%s）", user_id)
+        user_dir = (UPLOAD_DIR / str(user_id)).resolve()
+        if user_dir.exists() and UPLOAD_DIR.resolve() in user_dir.parents:
+            shutil.rmtree(user_dir, ignore_errors=True)
         storage.delete_user(user_id)
         return jsonify({"ok": True})
 
@@ -282,6 +427,70 @@ class DataHandler:
             "deleted_by_count": deleted_by_count,
             "total_deleted": deleted_by_age + deleted_by_count,
         })
+
+    # ---------- 用户 API Key（BYOK：每个用户管理自己的 Key） ----------
+    API_KEY_PROVIDERS = {
+        "deepseek": "DeepSeek（对话，必填）",
+        "zhipu": "智谱（知识库向量检索，可选）",
+    }
+
+    def list_api_keys(self):
+        """查看自己已配置的 API Key 状态（只返回打码提示，永不返回密文/明文）。"""
+        existing = {row["provider"]: row for row in storage.list_user_api_keys(request.user_id)}
+        providers = {}
+        for provider, label in self.API_KEY_PROVIDERS.items():
+            row = existing.get(provider)
+            providers[provider] = {
+                "label": label,
+                "configured": bool(row),
+                "hint": row["key_hint"] if row else None,
+                "updated_at": row["updated_at"] if row else None,
+            }
+        return jsonify({"providers": providers})
+
+    def set_api_key(self, provider):
+        """保存/更换自己的 API Key（加密存储，响应只回打码提示）。"""
+        provider = (provider or "").strip().lower()
+        if provider not in self.API_KEY_PROVIDERS:
+            return jsonify({"error": "不支持的 API Key 类型"}), 400
+        data = request.get_json(force=True, silent=True) or {}
+        try:
+            raw_key = key_vault.validate_api_key(data.get("api_key", ""))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        ciphertext = key_vault.encrypt_api_key(raw_key)
+        hint = key_vault.mask_api_key(raw_key)
+        storage.set_user_api_key(request.user_id, provider, ciphertext, hint)
+        payload = {
+            "ok": True,
+            "provider": provider,
+            "configured": True,
+            "hint": hint,
+        }
+        if provider == "zhipu":
+            # 保存智谱 Key 后，把该用户已有的文档/记忆补建向量（后台执行，不阻塞响应）
+            payload["reindexing"] = True
+            user_id = request.user_id
+            threading.Thread(
+                target=self._reindex_user_safely, args=(user_id,), daemon=True
+            ).start()
+        return jsonify(payload)
+
+    def _reindex_user_safely(self, user_id: int):
+        """后台为某个用户重建向量索引；异常只记日志，不影响接口。"""
+        try:
+            stats = self.rag_service.reindex_user(user_id)
+            logger.info("用户 %s 向量重建完成：%s", user_id, stats)
+        except Exception:
+            logger.exception("用户 %s 向量重建失败", user_id)
+
+    def delete_api_key(self, provider):
+        """删除自己的 API Key。"""
+        provider = (provider or "").strip().lower()
+        if provider not in self.API_KEY_PROVIDERS:
+            return jsonify({"error": "不支持的 API Key 类型"}), 400
+        deleted = storage.delete_user_api_key(request.user_id, provider)
+        return jsonify({"ok": True, "provider": provider, "configured": False, "deleted": deleted})
 
     # ---------- Token 用量与成本 ----------
     def get_my_usage(self):

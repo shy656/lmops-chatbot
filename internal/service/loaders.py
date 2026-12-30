@@ -10,8 +10,10 @@ UPLOAD_DIR = Path(__file__).resolve().parents[2] / "storage" / "uploads"
 # 允许上传的扩展名（与 load_file_to_text 支持的解析器保持一致）
 ALLOWED_EXTENSIONS = {".pdf", ".csv", ".txt", ".md"}
 
-# 单次上传大小上限（字节）
+# 单次上传大小默认上限（字节，管理员可在设置页通过 max_upload_mb 调整）
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+# 应用层硬上限（防止超大请求先打到业务逻辑；管理员可配的最大上传为 100MB）
+HARD_UPLOAD_LIMIT_BYTES = 100 * 1024 * 1024
 
 
 def load_file_to_text(path: str | Path) -> str:

@@ -9,6 +9,14 @@ from internal.service.chat_service import ChatService
 from internal.service.usage import estimate_cost, price_info, summarize, usage_from_message
 
 
+class _StubLLMFactory:
+    def __init__(self, llm):
+        self.llm = llm
+
+    def for_user(self, user_id):
+        return self.llm
+
+
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
@@ -80,7 +88,7 @@ def test_chat_records_token_usage_without_session():
     llm = _FakeLLM({"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500,
                     "input_token_details": {"cache_read": 200}})
     svc = ChatService(
-        llm=llm, settings=settings,
+        llm_factory=_StubLLMFactory(llm), settings=settings,
         rag_service=SimpleNamespace(retrieve_memories=lambda *a, **k: [], retrieve_hybrid=lambda *a, **k: []),
         mcp_tools=SimpleNamespace(get_tools=lambda: []),
     )

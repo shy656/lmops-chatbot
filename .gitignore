@@ -24,3 +24,7 @@ storage/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# 前端构建产物与本地应用注册标记
+web/
+.wbapp_*.genie

@@ -15,7 +15,6 @@ from typing import Annotated, Iterator, TypedDict
 from injector import inject
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_deepseek import ChatDeepSeek
 from langgraph.graph import START, END, StateGraph
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
@@ -23,6 +22,8 @@ from pydantic import BaseModel, Field
 from config.settings import Settings
 from internal.schema import ChatResponse
 from internal.service import knowledge, plugin_catalog, plugins, storage
+from internal.service.config_service import resolve_effective_settings
+from internal.service.llm_factory import LLMFactory
 from internal.service.mcp_tools import McpToolProvider
 from internal.service.rag_service import RagService
 from internal.service.usage import UsageCollector, record_usage, usage_from_message
@@ -102,7 +103,7 @@ _MEMORY_PROMPT = ChatPromptTemplate.from_messages([
 class ChatService:
     """聊天业务逻辑层：整个流程是一张 LangGraph 图。"""
 
-    llm: ChatDeepSeek
+    llm_factory: LLMFactory
     settings: Settings
     rag_service: RagService
     mcp_tools: McpToolProvider
@@ -110,12 +111,12 @@ class ChatService:
     # ---------- 对外接口 ----------
     def chat(self, user_id: int, message: str, session_id: int | None = None, system: str | None = None) -> ChatResponse:
         """非流式对话。"""
-        self._ensure_key()
+        llm = self.llm_factory.for_user(user_id)
         trace: list[str] = []
         usage: list[dict] = []
         started_at = time.time()
         try:
-            result = self._build_graph(trace, usage).invoke({
+            result = self._build_graph(llm, trace, usage, user_id=user_id).invoke({
                 "user_id": user_id,
                 "session_id": session_id,
                 "user_message": message,
@@ -133,11 +134,11 @@ class ChatService:
 
     def chat_stream(self, user_id: int, message: str, session_id: int | None = None, system: str | None = None) -> Iterator[str]:
         """流式对话（真 token 流式，用图的 stream_mode='messages'）。"""
-        self._ensure_key()
         trace: list[str] = []
         usage: list[dict] = []
         started_at = time.time()
-        graph = self._build_graph(trace, usage)
+        llm = self.llm_factory.for_user(user_id)
+        graph = self._build_graph(llm, trace, usage, user_id=user_id)
         try:
             for msg_chunk, metadata in graph.stream(
                 {"user_id": user_id, "session_id": session_id, "user_message": message, "system": system, "started_at": started_at, "messages": []},
@@ -158,15 +159,17 @@ class ChatService:
             raise
 
     # ---------- 建图：prepare → model ⇄ tools → save ----------
-    def _build_graph(self, trace: list[str] | None = None, usage: list[dict] | None = None):
+    def _build_graph(self, llm, trace: list[str] | None = None, usage: list[dict] | None = None, user_id: int | None = None):
         tools = self._enabled_tools()
-        temperature = self._float_setting("temperature", 0.7)
-        max_tokens = self._int_setting("max_tokens", getattr(self.settings, "deepseek_max_tokens", 2048))
+        # 对话参数：个人偏好优先，未设置时沿用平台默认（管理员改全局配置会影响未覆盖的用户）
+        effective = resolve_effective_settings(user_id)
+        temperature = effective["temperature"]
+        max_tokens = effective["max_tokens"]
         # 注意顺序：bind_tools 会返回新的绑定对象，之前 bind 的参数不会带过去，
         # 所以必须先 bind_tools，再在最外层 bind temperature/max_tokens
-        base = self.llm.bind(temperature=temperature, max_tokens=max_tokens)
+        base = llm.bind(temperature=temperature, max_tokens=max_tokens)
         llm_with_tools = (
-            self.llm.bind_tools(tools).bind(temperature=temperature, max_tokens=max_tokens)
+            llm.bind_tools(tools).bind(temperature=temperature, max_tokens=max_tokens)
             if tools
             else base
         )
@@ -255,7 +258,8 @@ class ChatService:
     # ---------- 消息组装（prepare 节点用）----------
     def _build_messages(self, user_id: int, message: str, session_id: int | None, system: str | None) -> list:
         parts = []
-        cfg_prompt = storage.get_setting("system_prompt", "").strip()
+        # 系统提示词：个人人设优先，未设置时沿用平台默认
+        cfg_prompt = (resolve_effective_settings(user_id).get("system_prompt") or "").strip()
         if cfg_prompt:
             parts.append(cfg_prompt)
         if system:
@@ -347,7 +351,7 @@ class ChatService:
         storage.add_message(session_id, "assistant", reply)
         if len(storage.get_messages(session_id)) <= 2:
             storage.set_conversation_title(session_id, user_msg[:20])
-        if storage.get_setting("auto_memory", "1") == "1":
+        if resolve_effective_settings(user_id)["auto_memory"]:
             text = f"用户：{user_msg}\n助手：{reply}"
             threading.Thread(target=self._extract_memories, args=(user_id, text), daemon=True).start()
 
@@ -394,7 +398,8 @@ class ChatService:
         """从对话中提取长期事实并写入记忆（后台线程执行，失败不影响主流程）。"""
         collector = UsageCollector()
         try:
-            chain = _MEMORY_PROMPT | self.llm.with_structured_output(MemoryExtraction)
+            llm = self.llm_factory.for_user(user_id)
+            chain = _MEMORY_PROMPT | llm.with_structured_output(MemoryExtraction)
             result = chain.invoke({"conversation": conversation_text}, config={"callbacks": [collector]})
             for fact in result.facts:
                 fact = (fact or "").strip()
@@ -406,21 +411,3 @@ class ChatService:
         finally:
             # 后台记忆提取也是真实的模型调用，计入 token 用量（kind=memory）
             record_usage(self.settings, user_id, None, collector.entries, "memory", getattr(self.settings, "deepseek_model", ""))
-
-    @staticmethod
-    def _float_setting(key: str, default: float) -> float:
-        try:
-            return float(storage.get_setting(key, str(default)))
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _int_setting(key: str, default: int) -> int:
-        try:
-            return int(storage.get_setting(key, str(default)))
-        except (TypeError, ValueError):
-            return default
-
-    def _ensure_key(self):
-        if not self.settings.deepseek_api_key:
-            raise RuntimeError("未配置 DEEPSEEK_API_KEY，请在项目根目录 .env 中填写后重启服务")

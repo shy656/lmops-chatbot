@@ -20,6 +20,7 @@ os.environ.setdefault("AUDIT_CLEANUP_INTERVAL_SECONDS", "86400")
 # 必须在导入应用前替换 DB_PATH
 tmp_dir = Path(tempfile.mkdtemp(prefix="llmops_pytest_"))
 from internal.service import storage  # noqa: E402
+from internal.service.rate_limit import limiter as _rate_limiter  # noqa: E402
 
 storage.DB_PATH = tmp_dir / "test.db"
 
@@ -45,6 +46,8 @@ for _name in RAG_MUTATING:
     setattr(RagService, _name, _rag_noop)
 RagService.retrieve_hybrid = lambda self, *a, **k: []
 RagService.retrieve_memories = lambda self, *a, **k: []
+RagService.reindex_user = lambda self, user_id: {"documents": 0, "memories": 0, "enabled": False}
+RagService.delete_user_vectors = lambda self, user_id: None
 
 import app.http.app as appmod  # noqa: E402  （触发建表，必须在 patch 之后）
 
@@ -59,10 +62,12 @@ _data_handler.UPLOAD_DIR = tmp_dir / "uploads"
 
 @pytest.fixture(autouse=True)
 def clean_db():
-    """每个用例前清空业务表并恢复默认设置/插件。"""
+    """每个用例前清空业务表、恢复默认设置/插件，并重置内存限流计数。"""
+    _rate_limiter.reset()
     with storage.db() as conn:
         for table in ("messages", "conversations", "memories", "documents",
-                      "audit_logs", "token_usage", "users", "settings", "plugins"):
+                      "audit_logs", "token_usage", "user_api_keys", "user_settings",
+                      "users", "settings", "plugins"):
             conn.execute(f"DELETE FROM {table}")
     storage.init_db()
     yield
