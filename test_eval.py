@@ -66,8 +66,8 @@ def main():
 
     # 种入测试文档
     for title, content in DOCS:
-        storage.add_document(EVAL_USER_ID, title, content)
-        rag.add_document(EVAL_USER_ID, title, content)
+        doc_id = storage.add_document(EVAL_USER_ID, title, content)
+        rag.add_document(EVAL_USER_ID, doc_id, title, content)
 
     try:
         total_c = total_f = 0
@@ -97,7 +97,7 @@ def main():
             d = next((x for x in storage.get_documents(EVAL_USER_ID) if x["title"] == title), None)
             if d:
                 storage.delete_document(d["id"], EVAL_USER_ID)
-                rag.delete_document(EVAL_USER_ID, title)
+                rag.delete_document(EVAL_USER_ID, d["id"], title)
 
 
 if __name__ == "__main__":

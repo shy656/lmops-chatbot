@@ -257,6 +257,9 @@ class ChatService:
             )
 
         relevant = self.rag_service.retrieve_memories(user_id, message)
+        if not relevant:
+            # 向量检索不可用/没命中时，降级为关键词匹配长期记忆
+            relevant = knowledge.retrieve_memories(message, storage.list_memories(user_id))
         if relevant:
             parts.append(
                 "以下是你的长期记忆（关于用户的信息，可能来自更早的对话）：\n"
@@ -267,6 +270,11 @@ class ChatService:
         hits = self.rag_service.retrieve_hybrid(user_id, message)
         if hits:
             parts.append("以下是知识库中与问题相关的资料，回答时请优先参考：\n" + "\n\n".join(f"【{t}】\n{c}" for t, c in hits))
+        else:
+            # 语义检索不可用/没命中时，降级为关键词检索（知识库文档切片打分）
+            keyword_hits = knowledge.retrieve(message, storage.get_documents(user_id))
+            if keyword_hits:
+                parts.append("以下是知识库中与问题相关的资料，回答时请优先参考：\n" + "\n\n".join(keyword_hits))
 
         messages = []
         if parts:
@@ -375,8 +383,8 @@ class ChatService:
             for fact in result.facts:
                 fact = (fact or "").strip()
                 if fact:
-                    storage.upsert_memory(user_id, fact)
-                    self.rag_service.add_memory(user_id, fact)
+                    mem_id = storage.upsert_memory(user_id, fact)
+                    self.rag_service.add_memory(user_id, fact, mem_id)
         except Exception:
             logger.exception("提取长期记忆失败（user_id=%s）", user_id)
 

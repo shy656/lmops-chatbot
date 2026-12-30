@@ -10,9 +10,11 @@ DB_PATH = Path(__file__).resolve().parents[2] / "storage" / "llmops.db"
 
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    # timeout + busy_timeout：后台记忆线程与请求并发写时先等锁，而不是直接报 database is locked
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout = 5000")
         yield conn
         conn.commit()
     finally:
@@ -23,6 +25,9 @@ def init_db():
     """建表、迁移、写入默认数据。应用启动时调用一次。"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
+        # WAL：读写并发不互斥（日志库放这里设置一次即持久生效）
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS conversations (
@@ -81,6 +86,13 @@ def init_db():
                 deleted_by_user INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
+            CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
+            CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_deleted ON audit_logs(deleted_by_user);
             """
         )
         _migrate_memories(conn)
@@ -170,16 +182,26 @@ def create_conversation(user_id, title="新对话"):
         return cur.lastrowid
 
 
-def list_conversations(user_id):
+def list_conversations(user_id, limit=None, offset=0):
+    """会话列表（按 id 倒序）。limit 为 None 时返回全部，否则分页。"""
+    sql = """SELECT c.id, c.title, c.created_at,
+                    (SELECT content FROM messages WHERE conversation_id = c.id
+                     ORDER BY id DESC LIMIT 1) AS last_message
+             FROM conversations c WHERE c.user_id = ? ORDER BY c.id DESC"""
+    params: list = [user_id]
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params += [int(limit), int(offset)]
     with db() as conn:
-        rows = conn.execute(
-            """SELECT c.id, c.title, c.created_at,
-                      (SELECT content FROM messages WHERE conversation_id = c.id
-                       ORDER BY id DESC LIMIT 1) AS last_message
-               FROM conversations c WHERE c.user_id = ? ORDER BY c.id DESC""",
-            (user_id,),
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_conversations(user_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM conversations WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
 
 
 def get_conversation(conv_id, user_id):
@@ -272,18 +294,36 @@ def delete_message(conv_id, message_id):
 
 # ---------- 记忆 ----------
 def upsert_memory(user_id, content):
+    """新增或刷新一条记忆，返回记忆 id（向量库按 id 建索引要用）。"""
     with db() as conn:
         conn.execute(
             """INSERT INTO memories (user_id, content) VALUES (?, ?)
                ON CONFLICT(user_id, content) DO UPDATE SET updated_at = datetime('now', 'localtime')""",
             (user_id, content),
         )
+        row = conn.execute(
+            "SELECT id FROM memories WHERE user_id = ? AND content = ?", (user_id, content)
+        ).fetchone()
+    return row["id"] if row else None
 
 
-def list_memories(user_id):
+def list_memories(user_id, limit=None, offset=0):
+    """记忆列表（按 id 倒序）。limit 为 None 时返回全部，否则分页。"""
+    sql = "SELECT * FROM memories WHERE user_id = ? ORDER BY id DESC"
+    params: list = [user_id]
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params += [int(limit), int(offset)]
     with db() as conn:
-        rows = conn.execute("SELECT * FROM memories WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_memories(user_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM memories WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
 
 
 def get_memory(mem_id, user_id):
@@ -309,13 +349,23 @@ def add_document(user_id, title, content, file_path=None):
         return cur.lastrowid
 
 
-def list_documents(user_id):
+def list_documents(user_id, limit=None, offset=0):
+    """文档列表（按 id 倒序）。limit 为 None 时返回全部，否则分页。"""
+    sql = "SELECT id, title, created_at, length(content) AS size FROM documents WHERE user_id = ? ORDER BY id DESC"
+    params: list = [user_id]
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params += [int(limit), int(offset)]
     with db() as conn:
-        rows = conn.execute(
-            "SELECT id, title, created_at, length(content) AS size FROM documents WHERE user_id = ? ORDER BY id DESC",
-            (user_id,),
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_documents(user_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM documents WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
 
 
 def get_documents(user_id):

@@ -26,7 +26,10 @@ class DataHandler:
 
     # ---------- 会话 ----------
     def list_conversations(self):
-        return jsonify(storage.list_conversations(request.user_id))
+        return self._paginate(
+            lambda **kw: storage.list_conversations(request.user_id, **kw),
+            lambda: storage.count_conversations(request.user_id),
+        )
 
     def create_conversation(self):
         conv_id = storage.create_conversation(request.user_id)
@@ -51,15 +54,18 @@ class DataHandler:
 
     # ---------- 记忆 ----------
     def list_memories(self):
-        return jsonify(storage.list_memories(request.user_id))
+        return self._paginate(
+            lambda **kw: storage.list_memories(request.user_id, **kw),
+            lambda: storage.count_memories(request.user_id),
+        )
 
     def add_memory(self):
         data = request.get_json(force=True, silent=True) or {}
         content = (data.get("content") or "").strip()
         if not content:
             return jsonify({"error": "content 不能为空"}), 400
-        storage.upsert_memory(request.user_id, content)
-        self.rag_service.add_memory(request.user_id, content)
+        mem_id = storage.upsert_memory(request.user_id, content)
+        self.rag_service.add_memory(request.user_id, content, mem_id)
         return jsonify({"ok": True})
 
     def delete_memory(self, mem_id):
@@ -67,12 +73,15 @@ class DataHandler:
         if not mem:
             return jsonify({"error": "记忆不存在"}), 404
         storage.delete_memory(mem_id, request.user_id)
-        self.rag_service.delete_memory(request.user_id, mem["content"])
+        self.rag_service.delete_memory(request.user_id, mem["content"], mem_id)
         return jsonify({"ok": True})
 
     # ---------- 知识库 ----------
     def list_documents(self):
-        return jsonify(storage.list_documents(request.user_id))
+        return self._paginate(
+            lambda **kw: storage.list_documents(request.user_id, **kw),
+            lambda: storage.count_documents(request.user_id),
+        )
 
     def add_document(self):
         data = request.get_json(force=True, silent=True) or {}
@@ -81,7 +90,7 @@ class DataHandler:
         if not content:
             return jsonify({"error": "content 不能为空"}), 400
         doc_id = storage.add_document(request.user_id, title, content)
-        self.rag_service.add_document(request.user_id, title, content)
+        self.rag_service.add_document(request.user_id, doc_id, title, content)
         return jsonify({"id": doc_id})
 
     def delete_document(self, doc_id):
@@ -89,7 +98,7 @@ class DataHandler:
         if not doc:
             return jsonify({"error": "文档不存在"}), 404
         storage.delete_document(doc_id, request.user_id)
-        self.rag_service.delete_document(request.user_id, doc["title"])
+        self.rag_service.delete_document(request.user_id, doc_id, title=doc["title"])
         self._remove_upload(doc.get("file_path"))
         return jsonify({"ok": True})
 
@@ -121,7 +130,7 @@ class DataHandler:
         if not new_content:
             return jsonify({"error": "content 不能为空"}), 400
         storage.update_document(doc_id, request.user_id, new_title, new_content)
-        self.rag_service.update_document(request.user_id, doc["title"], new_title, new_content)
+        self.rag_service.update_document(request.user_id, doc_id, new_title, new_content, old_title=doc["title"])
         return jsonify({"ok": True})
 
     def upload_document(self):
@@ -152,7 +161,7 @@ class DataHandler:
             return jsonify({"error": "文件内容为空或无法解析"}), 400
 
         doc_id = storage.add_document(request.user_id, filename, text, file_path=str(path))
-        self.rag_service.add_document(request.user_id, filename, text)
+        self.rag_service.add_document(request.user_id, doc_id, filename, text)
         return jsonify({"id": doc_id, "title": filename, "chars": len(text)})
 
     # ---------- 插件中心 ----------
@@ -269,6 +278,24 @@ class DataHandler:
             "deleted_by_age": deleted_by_age,
             "deleted_by_count": deleted_by_count,
             "total_deleted": deleted_by_age + deleted_by_count,
+        })
+
+    def _paginate(self, list_fn, count_fn):
+        """列表接口可选分页。
+
+        不带 limit/offset 时保持原来的数组返回（兼容现有前端）；
+        带上任一参数则返回 {"items": [...], "total": N, "limit": L, "offset": O}。
+        """
+        if "limit" not in request.args and "offset" not in request.args:
+            return jsonify(list_fn())
+        limit, offset, error = self._parse_page()
+        if error:
+            return error
+        return jsonify({
+            "items": list_fn(limit=limit, offset=offset),
+            "total": count_fn(),
+            "limit": limit,
+            "offset": offset,
         })
 
     @staticmethod

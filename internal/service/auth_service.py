@@ -3,7 +3,7 @@
 import jwt
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from injector import inject
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -35,7 +35,7 @@ class AuthService:
         """签发 token（含 user_id + 过期时间）。"""
         payload = {
             "user_id": user_id,
-            "exp": datetime.utcnow() + timedelta(hours=self.settings.token_expire_hours),
+            "exp": datetime.now(timezone.utc) + timedelta(hours=self.settings.token_expire_hours),
         }
         return jwt.encode(payload, self.settings.secret_key, algorithm="HS256")
 

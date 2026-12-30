@@ -5,7 +5,9 @@
 - 检索：similarity_search 取 top-k
 """
 
+import hashlib
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ class RagService:
     _embeddings: Any = field(default=None, init=False, repr=False)
     _store: Any = field(default=None, init=False, repr=False)
     _memory_store: Any = field(default=None, init=False, repr=False)
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def enabled(self) -> bool:
@@ -41,69 +44,86 @@ class RagService:
         return bool(self.settings.zhipu_api_key)
 
     def _ensure(self):
-        """懒加载 embedding + 向量库。"""
+        """懒加载 embedding + 向量库（加锁，避免后台记忆线程与请求线程重复初始化）。"""
         if self._store is not None:
             return
         if not self.enabled:
             raise RuntimeError("未配置 ZHIPU_API_KEY")
-        from langchain_chroma import Chroma
-        from langchain_openai import OpenAIEmbeddings
+        with self._lock:
+            if self._store is not None:
+                return
+            from langchain_chroma import Chroma
+            from langchain_openai import OpenAIEmbeddings
 
-        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-        self._embeddings = OpenAIEmbeddings(
-            model=self.settings.zhipu_embedding_model,
-            api_key=self.settings.zhipu_api_key,
-            base_url=self.settings.zhipu_base_url,
-        )
-        self._store = Chroma(
-            collection_name="llmops_documents",
-            embedding_function=self._embeddings,
-            persist_directory=str(CHROMA_DIR),
-        )
-        self._memory_store = Chroma(
-            collection_name="llmops_memories",
-            embedding_function=self._embeddings,
-            persist_directory=str(CHROMA_DIR),
-        )
+            CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+            self._embeddings = OpenAIEmbeddings(
+                model=self.settings.zhipu_embedding_model,
+                api_key=self.settings.zhipu_api_key,
+                base_url=self.settings.zhipu_base_url,
+            )
+            self._store = Chroma(
+                collection_name="llmops_documents",
+                embedding_function=self._embeddings,
+                persist_directory=str(CHROMA_DIR),
+            )
+            self._memory_store = Chroma(
+                collection_name="llmops_memories",
+                embedding_function=self._embeddings,
+                persist_directory=str(CHROMA_DIR),
+            )
 
-    def _add_chunks(self, user_id: int, title: str, content: str):
+    @staticmethod
+    def _doc_where(user_id: int, doc_id: int) -> dict:
+        """按文档主键定位向量（不再用 title，同名文档不会互相覆盖/误删）。"""
+        return {"$and": [{"doc_id": int(doc_id)}, {"user_id": int(user_id)}]}
+
+    def _add_chunks(self, user_id: int, doc_id: int, title: str, content: str):
         """切块 + 向量化 + 存入向量库（内部方法，需先 _ensure）。"""
         chunks = _SPLITTER.split_text(content)
         if chunks:
             self._store.add_texts(
                 texts=chunks,
-                metadatas=[{"title": title, "user_id": user_id} for _ in chunks],
-                ids=[f"{user_id}-{title}-{i}" for i in range(len(chunks))],
+                metadatas=[
+                    {"doc_id": int(doc_id), "title": title, "user_id": int(user_id)}
+                    for _ in chunks
+                ],
+                ids=[f"u{int(user_id)}-d{int(doc_id)}-{i}" for i in range(len(chunks))],
             )
 
-    def add_document(self, user_id: int, title: str, content: str):
-        """新增文档：删旧同名 + 向量化入库。未配置 key 或失败时静默跳过。"""
+    def add_document(self, user_id: int, doc_id: int, title: str, content: str):
+        """新增文档：按 doc_id 清旧向量 + 向量化入库。未配置 key 或失败时跳过。"""
         if not self.enabled:
             return
         try:
             self._ensure()
-            self._store.delete(where={"$and": [{"title": title}, {"user_id": user_id}]})
-            self._add_chunks(user_id, title, content)
+            self._store.delete(where=self._doc_where(user_id, doc_id))
+            self._add_chunks(user_id, doc_id, title, content)
         except Exception:
             logger.exception("RAG 向量写入/删除失败，已跳过")
 
-    def update_document(self, user_id: int, old_title: str, new_title: str, content: str):
-        """改文档：删旧向量 + 重新向量化新内容。"""
+    def update_document(self, user_id: int, doc_id: int, title: str, content: str, old_title: str | None = None):
+        """改文档：按 doc_id 删旧向量（兼容旧数据时按 old_title 兜底）+ 重新向量化。"""
         if not self.enabled:
             return
         try:
             self._ensure()
-            self._store.delete(where={"$and": [{"title": old_title}, {"user_id": user_id}]})
-            self._add_chunks(user_id, new_title, content)
+            self.delete_document(user_id, doc_id, title=old_title)
+            self._add_chunks(user_id, doc_id, title, content)
         except Exception:
             logger.exception("RAG 向量写入/删除失败，已跳过")
 
-    def delete_document(self, user_id: int, title: str):
-        """按标题从向量库删除。"""
+    def delete_document(self, user_id: int, doc_id: int, title: str | None = None):
+        """按 doc_id 删除文档向量；旧版本（元数据无 doc_id）用 title 兜底清理。"""
         if not self.enabled or self._store is None:
             return
         try:
-            self._store.delete(where={"$and": [{"title": title}, {"user_id": user_id}]})
+            where = self._doc_where(user_id, doc_id)
+            got = self._store.get(where=where)
+            if got and got.get("ids"):
+                self._store.delete(where=where)
+            elif title:
+                # 兼容旧数据：旧版向量 id 是 "user_id-title-i"、元数据没有 doc_id
+                self._store.delete(where={"$and": [{"title": title}, {"user_id": int(user_id)}]})
         except Exception:
             logger.exception("RAG 向量写入/删除失败，已跳过")
 
@@ -180,27 +200,38 @@ class RagService:
             return []
 
     # ---------- 记忆向量化（短文本，不切块，每条一个向量） ----------
-    def add_memory(self, user_id: int, content: str):
+    @staticmethod
+    def _memory_vector_id(user_id: int, memory_id: int | None, content: str) -> str:
+        """记忆向量 id：优先用记忆主键，避免把整条 content 拼进 id（过长且变更即变）。"""
+        if memory_id is not None:
+            return f"u{int(user_id)}-m{int(memory_id)}"
+        digest = hashlib.md5(content.encode("utf-8")).hexdigest()[:16]
+        return f"u{int(user_id)}-mh-{digest}"
+
+    def add_memory(self, user_id: int, content: str, memory_id: int | None = None):
         """把一条记忆向量化存入记忆向量库。"""
         if not self.enabled:
             return
         try:
             self._ensure()
-            self._memory_store.delete(ids=[f"{user_id}-{content}"])
-            self._memory_store.add_texts(
-                texts=[content],
-                metadatas=[{"content": content, "user_id": user_id}],
-                ids=[f"{user_id}-{content}"],
-            )
+            key = self._memory_vector_id(user_id, memory_id, content)
+            meta: dict = {"user_id": int(user_id)}
+            if memory_id is not None:
+                meta["memory_id"] = int(memory_id)
+            self._memory_store.delete(ids=[key])
+            self._memory_store.add_texts(texts=[content], metadatas=[meta], ids=[key])
         except Exception:
             logger.exception("RAG 向量写入/删除失败，已跳过")
 
-    def delete_memory(self, user_id: int, content: str):
-        """从记忆向量库删除一条记忆。"""
+    def delete_memory(self, user_id: int, content: str, memory_id: int | None = None):
+        """从记忆向量库删除一条记忆（同时兼容清理旧版 id）。"""
         if not self.enabled or self._memory_store is None:
             return
         try:
-            self._memory_store.delete(ids=[f"{user_id}-{content}"])
+            ids = [self._memory_vector_id(user_id, memory_id, content)]
+            if memory_id is not None:
+                ids.append(f"{int(user_id)}-{content}")   # 旧版 id，升级后顺手清掉
+            self._memory_store.delete(ids=ids)
         except Exception:
             logger.exception("RAG 向量写入/删除失败，已跳过")
 
