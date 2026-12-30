@@ -1,39 +1,32 @@
-"""端到端 evals：检索 + 生成 + LLM-as-judge 打分。
+"""端到端 RAG 评测：检索 + 生成 + LLM-as-judge 打分。
 
-对比 test_recall.py（只测检索召回），这个测「完整 RAG 回答质量」：
-- 正确性 correctness：答对了吗
-- 忠实度 faithfulness：有没有编造资料里没有的东西
+- 正确性 correctness（1-5）：回答是否包含参考答案的关键信息、是否答对
+- 忠实度 faithfulness（1-5）：回答是否只基于检索到的资料、有没有编造
+
+使用临时数据库 + 临时向量库，自动种入 eval_data.py 的数据集，不碰真实 storage。
+需要 .env 中配置 DEEPSEEK_API_KEY；未配置 ZHIPU_API_KEY 时自动退化为关键词检索。
 
 用法：env\\Scripts\\python.exe test_eval.py
 """
 
-import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain_deepseek import ChatDeepSeek
 from pydantic import BaseModel, Field
 
-from config.settings import Settings
-from internal.service import storage
-from internal.service.rag_service import RagService
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from eval_data import CASES, DOCS  # noqa: E402
 
 load_dotenv()
 
-EVAL_USER_ID = 1
-
-# 评测集：(问题, 参考答案关键信息)
-TEST_CASES = [
-    ("几点上班？", "9 点"),
-    ("迟到一次扣多少钱？", "50 元"),
-    ("每年有几天年假？", "15 天"),
-    ("每月有没有餐补？", "有餐补"),
-]
-
-# 先种进知识库的测试文档
-DOCS = [
-    ("公司考勤制度", "员工每天上午 9 点上班，下午 18 点下班。迟到一次扣 50 元。"),
-    ("公司福利制度", "员工每年有 15 天带薪年假。每月有 500 元餐补。"),
-]
+EVAL_USER_ID = 900001
 
 
 class JudgeResult(BaseModel):
@@ -58,24 +51,44 @@ def _judge(llm, question, answer, context, expected) -> JudgeResult:
 
 
 def main():
-    rag = RagService(Settings())
+    from config.settings import Settings
+    from internal.service import knowledge, storage
+    import internal.service.rag_service as rag_mod
+    from internal.service.rag_service import RagService
+
+    tmp = Path(tempfile.mkdtemp(prefix="llmops_eval_"))
+    storage.DB_PATH = tmp / "eval.db"
+    rag_mod.CHROMA_DIR = tmp / "chroma"
+    storage.init_db()
+
+    settings = Settings()
+    if not settings.deepseek_api_key:
+        print("未配置 DEEPSEEK_API_KEY，无法运行端到端评测。")
+        sys.exit(1)
+
+    rag = RagService(settings)
     llm = ChatDeepSeek(
-        model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
+        model=settings.deepseek_model,
+        api_key=settings.deepseek_api_key,
+        base_url=settings.deepseek_base_url,
     )
 
-    # 种入测试文档
+    # 种入评测文档（临时库 + 临时向量库）
     for title, content in DOCS:
         doc_id = storage.add_document(EVAL_USER_ID, title, content)
         rag.add_document(EVAL_USER_ID, doc_id, title, content)
 
+    docs = storage.get_documents(EVAL_USER_ID)
+    total_c = total_f = 0
+    print(f"数据集：{len(DOCS)} 篇文档 / {len(CASES)} 个问题\n")
     try:
-        total_c = total_f = 0
-        print(f"共 {len(TEST_CASES)} 个问题：\n")
-        for question, expected in TEST_CASES:
-            # 1. 检索
+        for question, _, expected in CASES:
+            # 1. 检索：优先混合检索，不可用时降级关键词检索
             hits = rag.retrieve_hybrid(EVAL_USER_ID, question, top_k=3)
-            context = "\n\n".join(f"【{t}】{c}" for t, c in hits)
+            if hits:
+                context = "\n\n".join(f"【{t}】{c}" for t, c in hits)
+            else:
+                context = "\n\n".join(knowledge.retrieve(question, docs, top_k=3))
             # 2. 生成
             answer = llm.invoke([
                 ("system", "根据下面的资料回答问题，只依据资料，不要编造：\n\n" + context),
@@ -89,15 +102,10 @@ def main():
             print(f"  答：{answer}")
             print(f"  正确性 {v.correctness}/5 · 忠实度 {v.faithfulness}/5 —— {v.reason}\n")
 
-        n = len(TEST_CASES)
-        print(f"平均正确性：{total_c/n:.1f}/5   平均忠实度：{total_f/n:.1f}/5")
+        n = len(CASES)
+        print(f"平均正确性：{total_c / n:.2f}/5   平均忠实度：{total_f / n:.2f}/5   （n={n}）")
     finally:
-        # 清理测试文档
-        for title, _ in DOCS:
-            d = next((x for x in storage.get_documents(EVAL_USER_ID) if x["title"] == title), None)
-            if d:
-                storage.delete_document(d["id"], EVAL_USER_ID)
-                rag.delete_document(EVAL_USER_ID, d["id"], title)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

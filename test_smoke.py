@@ -289,7 +289,7 @@ class _BoomGraph:
 
 svc2 = ChatService.__new__(ChatService)
 svc2.settings = SimpleNamespace(deepseek_api_key="test-key", deepseek_model="test-model")
-svc2._build_graph = lambda trace=None: _BoomGraph()
+svc2._build_graph = lambda trace=None, usage=None: _BoomGraph()
 before_fail = client.get("/audit-logs/me?limit=1", headers=hb).get_json()["total"]
 try:
     svc2.chat(bob_id, "会失败的提问")

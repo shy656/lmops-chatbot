@@ -86,6 +86,21 @@ def init_db():
                 deleted_by_user INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
+            CREATE TABLE IF NOT EXISTS token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                session_id INTEGER,
+                kind TEXT NOT NULL DEFAULT 'chat',
+                model TEXT,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost REAL NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_token_usage_user ON token_usage(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at);
             CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
             CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id, id DESC);
@@ -564,3 +579,103 @@ def cleanup_audit_logs(retention_days=30, max_rows=5000):
             )
             deleted_by_count = max(cur.rowcount, 0)
     return deleted_by_age, deleted_by_count
+
+
+# ---------- Token 用量统计 ----------
+def add_token_usage(user_id, session_id, kind, model, prompt_tokens, completion_tokens,
+                    cached_tokens, total_tokens, cost):
+    with db() as conn:
+        cur = conn.execute(
+            """INSERT INTO token_usage
+               (user_id, session_id, kind, model, prompt_tokens, completion_tokens,
+                cached_tokens, total_tokens, cost)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (user_id, session_id, kind, model, int(prompt_tokens), int(completion_tokens),
+             int(cached_tokens), int(total_tokens), float(cost)),
+        )
+        return cur.lastrowid
+
+
+def _usage_where(user_id=None, since_days=None, prefix=""):
+    clauses: list[str] = []
+    params: list = []
+    if user_id is not None:
+        clauses.append(f"{prefix}user_id = ?")
+        params.append(user_id)
+    if since_days and int(since_days) > 0:
+        clauses.append(f"{prefix}created_at >= datetime('now', 'localtime', ?)")
+        params.append(f"-{int(since_days)} days")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
+
+
+def get_usage_summary(user_id=None, since_days=None):
+    """用量汇总：请求数、输入/输出/缓存 token、总 token、估算费用（元）。"""
+    where, params = _usage_where(user_id, since_days)
+    with db() as conn:
+        row = conn.execute(
+            f"""SELECT COUNT(*) AS requests,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost), 0) AS cost
+                FROM token_usage{where}""",
+            params,
+        ).fetchone()
+    return dict(row)
+
+
+def get_usage_by_day(user_id=None, days=30):
+    """按天汇总（升序，只返回有记录的日期）。"""
+    where, params = _usage_where(user_id, days)
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT date(created_at) AS date, COUNT(*) AS requests,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost), 0) AS cost
+                FROM token_usage{where}
+                GROUP BY date(created_at) ORDER BY date ASC""",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_usage_by_kind(user_id=None, since_days=None):
+    """按来源拆分：chat（对话）/ memory（记忆提取）/ moderation（内容审核）。"""
+    where, params = _usage_where(user_id, since_days)
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT kind, COUNT(*) AS requests,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost), 0) AS cost
+                FROM token_usage{where}
+                GROUP BY kind ORDER BY cost DESC""",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_usage_by_user(days=None):
+    """管理员视图：每个用户的用量汇总（没有用量的用户也列出，显示 0）。"""
+    join_cond = ""
+    params: list = []
+    if days and int(days) > 0:
+        join_cond = " AND t.created_at >= datetime('now', 'localtime', ?)"
+        params.append(f"-{int(days)} days")
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT u.id AS user_id, u.username, COUNT(t.id) AS requests,
+                       COALESCE(SUM(t.prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(t.completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(t.total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(t.cost), 0) AS cost
+                FROM users u LEFT JOIN token_usage t ON t.user_id = u.id{join_cond}
+                GROUP BY u.id ORDER BY cost DESC, u.id ASC""",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]

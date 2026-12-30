@@ -73,4 +73,8 @@ class Router:
         bp.add_url_rule("/audit-logs/<int:log_id>", view_func=self.data_handler.delete_audit_log, methods=["DELETE"])
         bp.add_url_rule("/audit-logs/cleanup", view_func=role_required("admin")(self.data_handler.cleanup_audit_logs), methods=["POST"])
 
+        # Token 用量与成本：登录用户看自己的；管理员看全站并按用户拆分
+        bp.add_url_rule("/usage/me", view_func=self.data_handler.get_my_usage)
+        bp.add_url_rule("/usage", view_func=role_required("admin")(self.data_handler.get_usage))
+
         app.register_blueprint(bp)

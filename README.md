@@ -28,13 +28,17 @@ llmops/
 │       ├── loaders.py              # 上传文件解析
 │       ├── mcp_tools.py            # MCP 工具加载
 │       ├── plugins.py / plugin_catalog.py  # 内置插件工具
+│       ├── usage.py                # token 用量提取、成本估算与写入
 │       └── config_service.py       # 设置项读写与校验
 ├── templates/ static/              # Flask 自带页面（登录 + 会话 + 流式对话）
 ├── storage/                        # 运行时数据（已 gitignore）：SQLite、上传文件、向量库
-├── tests/                          # pytest 测试（临时数据库，不联网）
+├── tests/                          # pytest 测试（临时数据库，不联网；含 test_usage.py）
+├── docs/eval-report.md             # RAG 评测报告（指标与分析）
+├── eval_data.py                    # RAG 评测数据集（10 篇文档 / 15 个问题）
 ├── test_smoke.py                   # 手动/CI 冒烟脚本（82 项）
 ├── verify_manual.py                # 对着运行中的服务做参数校验验证
-├── test_recall.py / test_eval.py   # 召回率 / 回答质量评估脚本
+├── test_recall.py                  # 检索评测：关键词 / 向量 / 混合 Recall@3、MRR
+├── test_eval.py                    # 端到端评测：生成 + LLM-as-judge 打分
 ├── requirements.txt
 └── requirements-dev.txt            # 开发依赖（pytest）
 ```
@@ -66,6 +70,9 @@ curl http://127.0.0.1:5000/ping
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | 模型名（`deepseek-chat` / `deepseek-reasoner`） |
 | `DEEPSEEK_MAX_TOKENS` | `4096` | 默认最大输出 token（设置里改 `max_tokens` 会覆盖） |
+| `DEEPSEEK_PRICE_INPUT_PER_M` | `2.0` | 成本估算：输入（缓存未命中）价格，元 / 百万 token |
+| `DEEPSEEK_PRICE_CACHE_INPUT_PER_M` | `0.5` | 成本估算：输入（缓存命中）价格，元 / 百万 token |
+| `DEEPSEEK_PRICE_OUTPUT_PER_M` | `8.0` | 成本估算：输出价格，元 / 百万 token |
 | `ZHIPU_API_KEY` | 空 | 智谱 embedding Key；不填时 RAG 自动降级为关键词检索 |
 | `ZHIPU_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4/` | 智谱接口地址 |
 | `ZHIPU_EMBEDDING_MODEL` | `embedding-2` | embedding 模型 |
@@ -215,6 +222,32 @@ data: [DONE]
 
 记录字段：`id, user_id, session_id, user_input, final_output, tool_calls(JSON), latency_ms, status, deleted_by_user, created_at`。
 
+### Token 用量与成本
+
+每次模型调用（流式 / 非流式）从返回中提取 `usage` 并写入 `token_usage` 表；统计覆盖**对话、后台记忆提取（`kind=memory`）、LLM 内容审核（`kind=moderation`）**，不含 embedding 调用。按环境变量配置的价格估算成本（区分输入未命中 / 缓存命中 / 输出），用量写入失败只记日志、不影响对话。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/usage/me` | 登录用户 | 只看自己的用量；`?days=` 默认 30，范围 1~365 |
+| GET | `/usage` | 管理员 | 全站汇总；支持 `days`、`user_id` 筛选，并返回 `by_user` 每个用户的汇总 |
+
+响应结构：
+
+```json
+{
+  "days": 30,
+  "summary": {"requests": 12, "prompt_tokens": 5300, "completion_tokens": 890,
+              "cached_tokens": 384, "total_tokens": 6190, "cost": 0.01202},
+  "by_day": [{"date": "2026-12-30", "requests": 12, "prompt_tokens": 5300,
+              "completion_tokens": 890, "total_tokens": 6190, "cost": 0.01202}],
+  "by_kind": [{"kind": "chat", "requests": 10, "total_tokens": 5600, "cost": 0.0112}],
+  "pricing": {"currency": "CNY", "unit": "元 / 百万 token",
+              "input_per_m": 2.0, "cache_input_per_m": 0.5, "output_per_m": 8.0}
+}
+```
+
+管理员 `/usage` 额外带 `by_user: [{user_id, username, requests, prompt_tokens, completion_tokens, total_tokens, cost}]`。`days` 非法（非整数或超出 1~365）、`user_id` 非整数返回 400。
+
 ### 用户管理（仅管理员）
 
 | 方法 | 路径 | 说明 |
@@ -233,14 +266,30 @@ data: [DONE]
 
 ## 数据与安全
 
-- SQLite 位于 `storage/llmops.db`，开启 **WAL**、`busy_timeout=5000`，并为用户/会话/消息/记忆/文档/审计查询建立索引。
+- SQLite 位于 `storage/llmops.db`，开启 **WAL**、`busy_timeout=5000`，并为用户/会话/消息/记忆/文档/审计/token 用量查询建立索引。
 - 数据库、上传文件、向量库都在 `storage/` 下，已被 `.gitignore` 忽略；`.env` 同样不入库。
 - 上传限制：仅 `.pdf/.csv/.txt/.md`，最大 10MB，按用户子目录 + UUID 存储，删除文档时清理物理文件。
 - `debug` 默认关闭，生产请保持 `FLASK_DEBUG=0` 并修改 `SECRET_KEY`。
 
-## 测试
+## 评测结果
+
+完整报告见 [`docs/eval-report.md`](docs/eval-report.md)。数据集为 `eval_data.py` 的 10 篇制度文档 / 15 个问题，脚本在临时库 + 临时向量库中运行，不影响真实数据。
+
+**检索（top_k=3）**
+
+| 检索方式 | Recall@3 | MRR@3 |
+|---|---|---|
+| 关键词检索 | 100.0% | 1.000 |
+| 纯向量检索 | 60.0% | 0.489 |
+| 混合检索（RRF） | 93.3% | 0.756 |
+
+**端到端（混合检索 + `deepseek-chat` + LLM-as-judge）**：平均正确性 **4.73/5**，平均忠实度 **5.00/5**（14/15 题正确；唯一错题是混合检索漏掉了目标文档，模型如实回答"资料中没有"，未编造）。结论：生成侧稳定，瓶颈主要在检索召回。
 
 ```bash
+# 复现评测（需要 .env 中的 API Key）
+env\Scripts\python.exe test_recall.py
+env\Scripts\python.exe test_eval.py
+
 # pytest 套件（临时数据库，不连真实 LLM / embedding / MCP）
 env\Scripts\python.exe -m pip install -r requirements-dev.txt
 env\Scripts\python.exe -m pytest
@@ -250,8 +299,4 @@ env\Scripts\python.exe test_smoke.py
 
 # 对着已启动的 5000 服务验证参数校验 / 当前配置（会提示输入用户名密码）
 env\Scripts\python.exe verify_manual.py
-
-# 可选：召回率 / 回答质量评估（需要真实 API Key 与真实库）
-env\Scripts\python.exe test_recall.py
-env\Scripts\python.exe test_eval.py
 ```

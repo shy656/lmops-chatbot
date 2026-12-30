@@ -62,7 +62,7 @@ def clean_db():
     """每个用例前清空业务表并恢复默认设置/插件。"""
     with storage.db() as conn:
         for table in ("messages", "conversations", "memories", "documents",
-                      "audit_logs", "users", "settings", "plugins"):
+                      "audit_logs", "token_usage", "users", "settings", "plugins"):
             conn.execute(f"DELETE FROM {table}")
     storage.init_db()
     yield

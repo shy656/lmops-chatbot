@@ -25,6 +25,7 @@ from internal.schema import ChatResponse
 from internal.service import knowledge, plugin_catalog, plugins, storage
 from internal.service.mcp_tools import McpToolProvider
 from internal.service.rag_service import RagService
+from internal.service.usage import UsageCollector, record_usage, usage_from_message
 
 logger = logging.getLogger(__name__)
 
@@ -111,9 +112,10 @@ class ChatService:
         """非流式对话。"""
         self._ensure_key()
         trace: list[str] = []
+        usage: list[dict] = []
         started_at = time.time()
         try:
-            result = self._build_graph(trace).invoke({
+            result = self._build_graph(trace, usage).invoke({
                 "user_id": user_id,
                 "session_id": session_id,
                 "user_message": message,
@@ -122,18 +124,20 @@ class ChatService:
                 "messages": [],
             })
         except Exception as e:
-            # 失败请求即使没调用工具也记审计，便于排查
+            # 失败请求也记录已产生的用量与审计（即使没调用工具也记审计，便于排查）
+            record_usage(self.settings, user_id, session_id, usage, "chat", getattr(self.settings, "deepseek_model", ""))
             self._record_failed_audit(user_id, session_id, message, trace, started_at, e)
             raise
         reply = result["messages"][-1].content or ""
-        return ChatResponse(reply=reply, model=self.settings.deepseek_model)
+        return ChatResponse(reply=reply, model=getattr(self.settings, "deepseek_model", ""))
 
     def chat_stream(self, user_id: int, message: str, session_id: int | None = None, system: str | None = None) -> Iterator[str]:
         """流式对话（真 token 流式，用图的 stream_mode='messages'）。"""
         self._ensure_key()
         trace: list[str] = []
+        usage: list[dict] = []
         started_at = time.time()
-        graph = self._build_graph(trace)
+        graph = self._build_graph(trace, usage)
         try:
             for msg_chunk, metadata in graph.stream(
                 {"user_id": user_id, "session_id": session_id, "user_message": message, "system": system, "started_at": started_at, "messages": []},
@@ -144,12 +148,17 @@ class ChatService:
                     delta = getattr(msg_chunk, "content", "") or ""
                     if delta:
                         yield delta
+        except GeneratorExit:
+            # 客户端中途断开：已产生的 token 仍要计入统计
+            record_usage(self.settings, user_id, session_id, usage, "chat", getattr(self.settings, "deepseek_model", ""))
+            raise
         except Exception as e:
+            record_usage(self.settings, user_id, session_id, usage, "chat", getattr(self.settings, "deepseek_model", ""))
             self._record_failed_audit(user_id, session_id, message, trace, started_at, e)
             raise
 
     # ---------- 建图：prepare → model ⇄ tools → save ----------
-    def _build_graph(self, trace: list[str] | None = None):
+    def _build_graph(self, trace: list[str] | None = None, usage: list[dict] | None = None):
         tools = self._enabled_tools()
         temperature = self._float_setting("temperature", 0.7)
         max_tokens = self._int_setting("max_tokens", getattr(self.settings, "deepseek_max_tokens", 2048))
@@ -184,6 +193,11 @@ class ChatService:
             # 记录模型请求过的工具（失败审计用；成功审计从 messages 汇总）
             if trace is not None and getattr(msg, "tool_calls", None):
                 trace.extend(tc["name"] for tc in msg.tool_calls)
+            # 记录本次模型调用的 token 用量（ReAct 多轮会累加多条）
+            if usage is not None:
+                u = usage_from_message(msg)
+                if u:
+                    usage.append(u)
             return {"messages": [msg]}
 
         def tools_node(state: ChatState):
@@ -219,8 +233,8 @@ class ChatService:
             return "tools"
 
         def save_node(state: ChatState):
-            """保存节点：存消息 + 后台提取记忆 + 记审计日志。"""
-            self._save(state)
+            """保存节点：记 token 用量 + 存消息 + 后台提取记忆 + 记审计日志。"""
+            self._save(state, usage)
             return {}
 
         g = StateGraph(ChatState)
@@ -319,8 +333,9 @@ class ChatService:
         return tools
 
     # ---------- 保存 + 记忆提取（save 节点用）----------
-    def _save(self, state: ChatState):
-        # 审计先记：调用了工具时即使没有 session_id 也要留痕（普通纯对话不记）
+    def _save(self, state: ChatState, usage: list[dict] | None = None):
+        # 用量与审计都先记：无论是否带 session_id，token 消耗和工具调用都要留痕
+        record_usage(self.settings, state["user_id"], state["session_id"], usage, "chat", getattr(self.settings, "deepseek_model", ""))
         self._record_audit(state)
         session_id = state["session_id"]
         if not session_id or not storage.owns_conversation(session_id, state["user_id"]):
@@ -377,9 +392,10 @@ class ChatService:
 
     def _extract_memories(self, user_id: int, conversation_text: str):
         """从对话中提取长期事实并写入记忆（后台线程执行，失败不影响主流程）。"""
+        collector = UsageCollector()
         try:
             chain = _MEMORY_PROMPT | self.llm.with_structured_output(MemoryExtraction)
-            result = chain.invoke({"conversation": conversation_text})
+            result = chain.invoke({"conversation": conversation_text}, config={"callbacks": [collector]})
             for fact in result.facts:
                 fact = (fact or "").strip()
                 if fact:
@@ -387,6 +403,9 @@ class ChatService:
                     self.rag_service.add_memory(user_id, fact, mem_id)
         except Exception:
             logger.exception("提取长期记忆失败（user_id=%s）", user_id)
+        finally:
+            # 后台记忆提取也是真实的模型调用，计入 token 用量（kind=memory）
+            record_usage(self.settings, user_id, None, collector.entries, "memory", getattr(self.settings, "deepseek_model", ""))
 
     @staticmethod
     def _float_setting(key: str, default: float) -> float:

@@ -31,7 +31,7 @@ class ChatHandler:
         denied = self._check_session(req)
         if denied:
             return denied
-        block = self.moderation_service.check_input(req.message)
+        block = self.moderation_service.check_input(req.message, request.user_id)
         if block:
             return jsonify({"error": block}), 400
         try:
@@ -58,7 +58,7 @@ class ChatHandler:
         denied = self._check_session(req)
         if denied:
             return denied
-        block = self.moderation_service.check_input(req.message)
+        block = self.moderation_service.check_input(req.message, request.user_id)
         if block:
             return jsonify({"error": block}), 400
 

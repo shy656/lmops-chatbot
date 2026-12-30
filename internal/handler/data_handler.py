@@ -9,11 +9,13 @@ from uuid import uuid4
 from flask import jsonify, request
 from injector import inject
 
+from config.settings import Settings
 from internal.schedule.audit_cleanup import cleanup_now
 from internal.service import plugin_catalog, storage
 from internal.service.config_service import ConfigService
 from internal.service.loaders import ALLOWED_EXTENSIONS, UPLOAD_DIR, load_file_to_text
 from internal.service.rag_service import RagService
+from internal.service.usage import price_info
 
 
 @inject
@@ -23,6 +25,7 @@ class DataHandler:
 
     rag_service: RagService
     config_service: ConfigService
+    settings: Settings
 
     # ---------- 会话 ----------
     def list_conversations(self):
@@ -279,6 +282,49 @@ class DataHandler:
             "deleted_by_count": deleted_by_count,
             "total_deleted": deleted_by_age + deleted_by_count,
         })
+
+    # ---------- Token 用量与成本 ----------
+    def get_my_usage(self):
+        """任何登录用户查看自己的 token 用量（只能看自己，忽略传入的 user_id）。"""
+        days, error = self._parse_days()
+        if error:
+            return error
+        return jsonify(self._usage_payload(request.user_id, days))
+
+    def get_usage(self):
+        """管理员查看用量：默认全站汇总，可按 user_id 筛选，并附每个用户的汇总表。"""
+        days, error = self._parse_days()
+        if error:
+            return error
+        raw_uid = request.args.get("user_id")
+        user_id = None
+        if raw_uid not in (None, ""):
+            try:
+                user_id = int(raw_uid)
+            except (TypeError, ValueError):
+                return jsonify({"error": "user_id 必须是整数"}), 400
+        payload = self._usage_payload(user_id, days)
+        payload["by_user"] = storage.get_usage_by_user(days)
+        return jsonify(payload)
+
+    def _usage_payload(self, user_id, days):
+        return {
+            "days": days,
+            "summary": storage.get_usage_summary(user_id=user_id, since_days=days),
+            "by_day": storage.get_usage_by_day(user_id=user_id, days=days),
+            "by_kind": storage.get_usage_by_kind(user_id=user_id, since_days=days),
+            "pricing": price_info(self.settings),
+        }
+
+    @staticmethod
+    def _parse_days(default=30):
+        try:
+            days = int(request.args.get("days", str(default)))
+        except (TypeError, ValueError):
+            return 0, (jsonify({"error": "days 必须是整数"}), 400)
+        if not (1 <= days <= 365):
+            return 0, (jsonify({"error": "days 需在 1 ~ 365 之间"}), 400)
+        return days, None
 
     def _paginate(self, list_fn, count_fn):
         """列表接口可选分页。
