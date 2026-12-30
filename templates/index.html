@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>聊天机器人</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <!-- 登录 / 注册 -->
+  <section id="auth-view" class="auth-view hidden">
+    <div class="auth-card">
+      <h1 class="auth-title">🤖 聊天机器人</h1>
+      <p id="auth-sub" class="auth-sub">登录以开始对话</p>
+      <form id="auth-form" novalidate>
+        <label class="field">
+          <span>用户名</span>
+          <input id="auth-username" type="text" maxlength="32" autocomplete="username" required>
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input id="auth-password" type="password" maxlength="128" autocomplete="current-password" required>
+        </label>
+        <div id="auth-error" class="auth-error"></div>
+        <button id="auth-submit" type="submit" class="primary-btn">登录</button>
+      </form>
+      <div class="auth-switch">
+        <span id="auth-tip">还没有账号？</span>
+        <button id="auth-mode-btn" type="button" class="link-btn">去注册</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 主界面 -->
+  <div id="app-view" class="app-view hidden">
+    <aside class="sidebar">
+      <button id="new-conv" class="new-conv-btn" type="button">＋ 新对话</button>
+      <div id="conv-list" class="conv-list"></div>
+      <div class="sidebar-footer">
+        <span id="user-name" class="user-name"></span>
+        <button id="logout" class="link-btn" type="button">退出</button>
+      </div>
+    </aside>
+
+    <section class="main">
+      <header class="topbar">
+        <div class="title">🤖 聊天机器人</div>
+        <div id="conv-title" class="conv-current"></div>
+      </header>
+
+      <div class="system-bar">
+        <input id="system" class="system-input" type="text"
+               placeholder="系统提示词（可选），例如：你是一个乐于助人的助手">
+      </div>
+
+      <main id="chat" class="chat"></main>
+
+      <footer class="input-bar">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="send" class="send-btn" type="button">发送</button>
+      </footer>
+    </section>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

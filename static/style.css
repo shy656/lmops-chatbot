@@ -1,0 +1,377 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bg: #f2f4f8;
+  --panel: #ffffff;
+  --border: #e4e7ec;
+  --user: #2563eb;
+  --text: #1f2937;
+  --muted: #9aa1ad;
+}
+
+html, body {
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* 顶部栏 */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.topbar .title {
+  font-size: 17px;
+  font-weight: 600;
+}
+.clear-btn {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  padding: 6px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.clear-btn:hover {
+  background: #f6f7f9;
+}
+
+/* 系统提示词栏 */
+.system-bar {
+  padding: 10px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.system-input {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+  outline: none;
+}
+.system-input:focus {
+  border-color: var(--user);
+}
+
+/* 消息区 */
+.chat {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.msg {
+  display: flex;
+}
+.msg.user {
+  justify-content: flex-end;
+}
+.msg.assistant {
+  justify-content: flex-start;
+}
+.bubble {
+  max-width: 72%;
+  padding: 12px 16px;
+  border-radius: 16px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 15px;
+}
+.msg.user .bubble {
+  background: var(--user);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+.msg.assistant .bubble {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 4px;
+}
+/* 空气泡时显示“正在输入…”占位 */
+.bubble:empty::after {
+  content: "正在输入…";
+  color: var(--muted);
+}
+
+/* 输入区 */
+.input-bar {
+  display: flex;
+  gap: 10px;
+  padding: 14px 20px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.input-bar textarea {
+  flex: 1;
+  resize: none;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 15px;
+  font-family: inherit;
+  outline: none;
+  max-height: 120px;
+}
+.input-bar textarea:focus {
+  border-color: var(--user);
+}
+.send-btn {
+  padding: 0 22px;
+  border: none;
+  border-radius: 10px;
+  background: var(--user);
+  color: #fff;
+  font-size: 15px;
+  cursor: pointer;
+}
+.send-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.send-btn:not(:disabled):hover {
+  background: #1d4ed8;
+}
+
+/* ============ 通用 ============ */
+.hidden {
+  display: none !important;
+}
+
+.link-btn {
+  border: none;
+  background: none;
+  color: var(--user);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 4px;
+}
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+/* ============ 登录 / 注册 ============ */
+.auth-view {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.auth-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 28px 26px;
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+}
+.auth-title {
+  font-size: 20px;
+  text-align: center;
+  margin-bottom: 6px;
+}
+.auth-sub {
+  font-size: 13px;
+  color: var(--muted);
+  text-align: center;
+  margin-bottom: 20px;
+}
+.field {
+  display: block;
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: var(--text);
+}
+.field span {
+  display: block;
+  margin-bottom: 6px;
+}
+.field input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 14px;
+  outline: none;
+}
+.field input:focus {
+  border-color: var(--user);
+}
+.auth-error {
+  min-height: 20px;
+  color: #dc2626;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.primary-btn {
+  width: 100%;
+  padding: 10px 0;
+  border: none;
+  border-radius: 8px;
+  background: var(--user);
+  color: #fff;
+  font-size: 15px;
+  cursor: pointer;
+}
+.primary-btn:hover {
+  background: #1d4ed8;
+}
+.primary-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.auth-switch {
+  margin-top: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* ============ 主界面：侧边栏 + 聊天区 ============ */
+.app-view {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.sidebar {
+  width: 240px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  min-height: 0;
+}
+.new-conv-btn {
+  margin: 14px 12px 10px;
+  padding: 9px 0;
+  border: 1px dashed #c7cdd8;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.new-conv-btn:hover {
+  border-color: var(--user);
+  color: var(--user);
+}
+.conv-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px;
+}
+.conv-empty {
+  padding: 16px 8px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+.conv-item {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  margin-bottom: 4px;
+}
+.conv-item:hover {
+  background: #f3f5f9;
+}
+.conv-item.active {
+  background: #e8f0ff;
+}
+.conv-title {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 9px 10px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conv-item.active .conv-title {
+  color: var(--user);
+  font-weight: 600;
+}
+.conv-del {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  cursor: pointer;
+  padding: 4px 8px;
+  visibility: hidden;
+}
+.conv-item:hover .conv-del {
+  visibility: visible;
+}
+.conv-del:hover {
+  color: #dc2626;
+}
+.sidebar-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+}
+.user-name {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conv-current {
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 50%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bubble.error {
+  color: #dc2626;
+}
+
+@media (max-width: 720px) {
+  .sidebar {
+    width: 170px;
+  }
+  .bubble {
+    max-width: 88%;
+  }
+}

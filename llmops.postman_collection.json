@@ -1,0 +1,81 @@
+{
+  "info": {
+    "name": "llmops 聊天机器人 API",
+    "description": "DeepSeek 聊天机器人接口测试集合。启动服务（python app.py）后即可使用。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:5000"
+    }
+  ],
+  "item": [
+    {
+      "name": "健康检查 /ping",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/ping",
+          "host": ["{{base_url}}"],
+          "path": ["ping"]
+        }
+      }
+    },
+    {
+      "name": "聊天首页 /",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/",
+          "host": ["{{base_url}}"],
+          "path": [""]
+        }
+      }
+    },
+    {
+      "name": "对话（非流式） /chat",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"message\": \"你好，介绍一下你自己\",\n  \"system\": \"你是一个乐于助人的助手\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/chat",
+          "host": ["{{base_url}}"],
+          "path": ["chat"]
+        }
+      }
+    },
+    {
+      "name": "对话（流式） /chat/stream",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"message\": \"用三句话介绍你自己\",\n  \"history\": [],\n  \"system\": \"\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/chat/stream",
+          "host": ["{{base_url}}"],
+          "path": ["chat", "stream"]
+        }
+      }
+    }
+  ]
+}

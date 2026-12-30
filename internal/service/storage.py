@@ -1,0 +1,516 @@
+"""SQLite 持久化：会话、消息、记忆、知识库、插件开关、设置、用户（多用户按 user_id 隔离）。"""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parents[2] / "storage" / "llmops.db"
+
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    """建表、迁移、写入默认数据。应用启动时调用一次。"""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                title TEXT DEFAULT '新对话',
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+                UNIQUE(user_id, content)
+            );
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS plugins (
+                name TEXT PRIMARY KEY,
+                enabled INTEGER DEFAULT 1,
+                config TEXT DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                session_id INTEGER,
+                user_input TEXT,
+                final_output TEXT,
+                tool_calls TEXT DEFAULT '[]',
+                latency_ms INTEGER,
+                status TEXT,
+                deleted_by_user INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+            """
+        )
+        _migrate_memories(conn)
+        _migrate_plugins(conn)
+        _migrate_user_id(conn)
+        _migrate_document_file_path(conn)
+        _migrate_audit_deleted_by_user(conn)
+        conn.executemany(
+            "INSERT OR IGNORE INTO plugins (name, enabled, config) VALUES (?, 1, '{}')",
+            [("get_current_time",), ("calculator",), ("random_number",),
+             ("day_of_week",), ("base64_codec",), ("random_password",),
+             ("web_search",), ("weather",)],
+        )
+        from config.settings import Settings
+
+        conn.executemany(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            [
+                ("auto_memory", "1"),
+                ("temperature", "0.7"),
+                ("max_tokens", str(Settings().deepseek_max_tokens)),
+                ("audit_retention_days", "30"),
+                ("audit_max_rows", "5000"),
+            ],
+        )
+
+
+def _migrate_memories(conn):
+    """旧版 memories 表没有 updated_at / user_id，重建并保留数据。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()]
+    if "updated_at" in cols and "user_id" in cols:
+        return
+    conn.execute("DROP TABLE IF EXISTS memories")
+    conn.execute(
+        """
+        CREATE TABLE memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now', 'localtime')),
+            updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+            UNIQUE(user_id, content)
+        )
+        """
+    )
+
+
+def _migrate_plugins(conn):
+    """旧版 plugins 表没有 config 列，补上。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(plugins)").fetchall()]
+    if "config" in cols:
+        return
+    conn.execute("ALTER TABLE plugins ADD COLUMN config TEXT DEFAULT '{}'")
+
+
+def _migrate_document_file_path(conn):
+    """documents 表补 file_path 列：记录上传文件的落盘路径，删除文档时清理。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(documents)").fetchall()]
+    if "file_path" not in cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN file_path TEXT")
+
+
+def _migrate_audit_deleted_by_user(conn):
+    """audit_logs 表补 deleted_by_user 列：用户软删除标记（管理员仍可见），默认 0。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()]
+    if "deleted_by_user" not in cols:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN deleted_by_user INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_user_id(conn):
+    """旧版 conversations / documents 没有 user_id，补上（旧数据归到 user 1）。"""
+    for table in ("conversations", "documents"):
+        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+        if "user_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+    ucols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+    if "role" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+
+
+# ---------- 会话 ----------
+def create_conversation(user_id, title="新对话"):
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO conversations (user_id, title) VALUES (?, ?)", (user_id, title)
+        )
+        return cur.lastrowid
+
+
+def list_conversations(user_id):
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT c.id, c.title, c.created_at,
+                      (SELECT content FROM messages WHERE conversation_id = c.id
+                       ORDER BY id DESC LIMIT 1) AS last_message
+               FROM conversations c WHERE c.user_id = ? ORDER BY c.id DESC""",
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_conversation(conv_id, user_id):
+    with db() as conn:
+        conv = conn.execute(
+            "SELECT * FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user_id)
+        ).fetchone()
+        if not conv:
+            return None
+        msgs = conn.execute(
+            "SELECT id, role, content FROM messages WHERE conversation_id = ? ORDER BY id", (conv_id,)
+        ).fetchall()
+    return {"id": conv["id"], "title": conv["title"], "messages": [dict(m) for m in msgs]}
+
+
+def owns_conversation(conv_id, user_id):
+    """会话是否属于该用户（越权校验用）。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user_id)
+        ).fetchone()
+    return row is not None
+
+
+def delete_conversation(conv_id, user_id):
+    """删除会话及其消息；会话不属于该用户时不删任何东西，返回 False。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user_id)
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
+        conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+    return True
+
+
+def get_messages(conv_id, limit=None):
+    """取会话消息（按时间正序）。limit 为正整数时只取最近 limit 条（内部倒序查完再反转）。"""
+    with db() as conn:
+        if limit and int(limit) > 0:
+            rows = conn.execute(
+                "SELECT id, role, content FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
+                (conv_id, int(limit)),
+            ).fetchall()
+            rows = list(reversed(rows))
+        else:
+            rows = conn.execute(
+                "SELECT id, role, content FROM messages WHERE conversation_id = ? ORDER BY id", (conv_id,)
+            ).fetchall()
+    return [{"id": r["id"], "role": r["role"], "content": r["content"]} for r in rows]
+
+
+def add_message(conv_id, role, content):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+            (conv_id, role, content),
+        )
+
+
+def set_conversation_title(conv_id, title):
+    with db() as conn:
+        conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title, conv_id))
+
+
+def delete_message(conv_id, message_id):
+    """删除一条消息及其所在的「问答对」（不影响其他轮次）。"""
+    with db() as conn:
+        msg = conn.execute(
+            "SELECT id, role FROM messages WHERE id = ? AND conversation_id = ?",
+            (message_id, conv_id),
+        ).fetchone()
+        if not msg:
+            return
+        conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        if msg["role"] == "user":
+            nxt = conn.execute(
+                "SELECT id FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id LIMIT 1",
+                (conv_id, message_id),
+            ).fetchone()
+        else:
+            nxt = conn.execute(
+                "SELECT id FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                (conv_id, message_id),
+            ).fetchone()
+        if nxt:
+            conn.execute("DELETE FROM messages WHERE id = ?", (nxt["id"],))
+
+
+# ---------- 记忆 ----------
+def upsert_memory(user_id, content):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO memories (user_id, content) VALUES (?, ?)
+               ON CONFLICT(user_id, content) DO UPDATE SET updated_at = datetime('now', 'localtime')""",
+            (user_id, content),
+        )
+
+
+def list_memories(user_id):
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM memories WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_memory(mem_id, user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, content FROM memories WHERE id = ? AND user_id = ?", (mem_id, user_id)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_memory(mem_id, user_id):
+    with db() as conn:
+        conn.execute("DELETE FROM memories WHERE id = ? AND user_id = ?", (mem_id, user_id))
+
+
+# ---------- 知识库 ----------
+def add_document(user_id, title, content, file_path=None):
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO documents (user_id, title, content, file_path) VALUES (?, ?, ?, ?)",
+            (user_id, title, content, file_path),
+        )
+        return cur.lastrowid
+
+
+def list_documents(user_id):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, created_at, length(content) AS size FROM documents WHERE user_id = ? ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_documents(user_id):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, content FROM documents WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_document(doc_id, user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, title, content, file_path FROM documents WHERE id = ? AND user_id = ?", (doc_id, user_id)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_document(doc_id, user_id, title, content):
+    with db() as conn:
+        conn.execute(
+            "UPDATE documents SET title = ?, content = ? WHERE id = ? AND user_id = ?",
+            (title, content, doc_id, user_id),
+        )
+
+
+def delete_document(doc_id, user_id):
+    with db() as conn:
+        conn.execute("DELETE FROM documents WHERE id = ? AND user_id = ?", (doc_id, user_id))
+
+
+# ---------- 插件 ----------
+def list_plugins():
+    with db() as conn:
+        rows = conn.execute("SELECT name, enabled, config FROM plugins").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_plugin(name, enabled):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO plugins (name, enabled) VALUES (?, ?)
+               ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled""",
+            (name, 1 if enabled else 0),
+        )
+
+
+def upsert_plugin(name, enabled, config="{}"):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO plugins (name, enabled, config) VALUES (?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled, config = excluded.config""",
+            (name, 1 if enabled else 0, config),
+        )
+
+
+# ---------- 设置 ----------
+def get_setting(key, default=None):
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO settings (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (key, str(value)),
+        )
+
+
+# ---------- 用户 ----------
+def create_user(username, password_hash, role="user"):
+    with db() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+                (username, password_hash, role),
+            )
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+
+def get_user_by_username(username):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def count_users():
+    with db() as conn:
+        row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+    return row["n"]
+
+
+def list_users():
+    with db() as conn:
+        rows = conn.execute("SELECT id, username, role, created_at FROM users ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_user(user_id):
+    with db() as conn:
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+
+# ---------- 审计日志 ----------
+def add_audit_log(user_id, session_id, user_input, final_output, tool_calls, latency_ms, status):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO audit_logs (user_id, session_id, user_input, final_output, tool_calls, latency_ms, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (user_id, session_id, user_input, final_output,
+             json.dumps(tool_calls or [], ensure_ascii=False), latency_ms, status),
+        )
+
+
+def list_audit_logs(user_id=None, limit=50, offset=0, include_deleted=True):
+    """查审计日志，返回 (rows, total)。
+
+    user_id 为 None 时查全部（管理员用），否则只看某个用户。
+    include_deleted=False 时过滤掉用户软删除的记录（普通用户视图用）；管理员视图传 True，仍能看到并带 deleted_by_user 标记。
+    limit/offset 用于分页，按 id 倒序（最新在前）。
+    """
+    clauses: list[str] = []
+    params: list = []
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if not include_deleted:
+        clauses.append("deleted_by_user = 0")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    with db() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM audit_logs{where}", params
+        ).fetchone()["n"]
+        rows = conn.execute(
+            f"SELECT * FROM audit_logs{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+    return [dict(r) for r in rows], total
+
+
+def get_audit_log(log_id):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def soft_delete_audit_log(log_id, user_id):
+    """用户软删除自己的记录：只标记 deleted_by_user=1，管理员视图仍可见。"""
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE audit_logs SET deleted_by_user = 1 WHERE id = ? AND user_id = ?",
+            (log_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def delete_audit_log(log_id):
+    """管理员硬删除：物理删除，双方都不可见。"""
+    with db() as conn:
+        cur = conn.execute("DELETE FROM audit_logs WHERE id = ?", (log_id,))
+        return cur.rowcount > 0
+
+
+def cleanup_audit_logs(retention_days=30, max_rows=5000):
+    """按保留策略清理审计日志，返回 (按天数删除条数, 按条数上限删除条数)。
+
+    - retention_days：删除早于 N 天的记录；<= 0 表示不按天数清理
+    - max_rows：最多保留最近 N 条（按 id 倒序）；<= 0 表示不限制条数
+    """
+    deleted_by_age = 0
+    deleted_by_count = 0
+    with db() as conn:
+        if retention_days and int(retention_days) > 0:
+            cur = conn.execute(
+                "DELETE FROM audit_logs WHERE created_at < datetime('now', 'localtime', ?)",
+                (f"-{int(retention_days)} days",),
+            )
+            deleted_by_age = max(cur.rowcount, 0)
+        if max_rows and int(max_rows) > 0:
+            cur = conn.execute(
+                """DELETE FROM audit_logs WHERE id NOT IN (
+                       SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
+                   )""",
+                (int(max_rows),),
+            )
+            deleted_by_count = max(cur.rowcount, 0)
+    return deleted_by_age, deleted_by_count
