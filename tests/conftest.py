@@ -32,6 +32,13 @@ McpToolProvider.get_tools = lambda self, *a, **k: []
 
 from internal.service.rag_service import RagService  # noqa: E402
 
+# 向量库与上传目录也指向临时目录：备份/恢复类用例不会碰到真实 storage
+from internal.service import loaders as _loaders  # noqa: E402
+from internal.service import rag_service as _rag_module  # noqa: E402
+
+_loaders.UPLOAD_DIR = tmp_dir / "uploads"
+_rag_module.CHROMA_DIR = tmp_dir / "chroma"
+
 # 接口/聊天测试默认不联网：把 RAG 的读写与检索方法替换成桩。
 # 需要测真实 RAG 实现时用 real_rag_methods fixture 恢复原始方法。
 RAG_MUTATING = ["add_document", "delete_document", "update_document", "add_memory", "delete_memory"]
@@ -50,6 +57,14 @@ RagService.reindex_user = lambda self, user_id: {"documents": 0, "memories": 0, 
 RagService.delete_user_vectors = lambda self, user_id: None
 
 import app.http.app as appmod  # noqa: E402  （触发建表，必须在 patch 之后）
+
+# 停掉审计清理后台线程（否则它启动时的那次清理会和首个用例建/清库并发，偶发 database locked/readonly）
+_sched = getattr(appmod, "_audit_cleanup_scheduler", None)
+if _sched is not None:
+    _sched.stop()
+    _t = getattr(_sched, "_thread", None)
+    if _t is not None:
+        _t.join(timeout=5)
 
 flask_app = appmod.app
 flask_app.config["TESTING"] = True

@@ -5,15 +5,16 @@ import logging
 import shutil
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from flask import jsonify, request
+from flask import Response, jsonify, request
 from injector import inject
 
 from config.settings import Settings
 from internal.schedule.audit_cleanup import cleanup_now
-from internal.service import key_vault, plugin_catalog, storage
+from internal.service import backup_service, key_vault, plugin_catalog, storage
 from internal.service.auth_service import AuthService
 from internal.service.config_service import ConfigService, document_quotas
 from internal.service.loaders import ALLOWED_EXTENSIONS, UPLOAD_DIR, load_file_to_text
@@ -377,6 +378,50 @@ class DataHandler:
             shutil.rmtree(user_dir, ignore_errors=True)
         storage.delete_user(user_id)
         return jsonify({"ok": True})
+
+    # ---------- 数据备份与恢复（管理员） ----------
+    def download_backup(self):
+        """把当前全部数据（数据库 + 上传文件 + 向量库）打成 zip 下载。"""
+        try:
+            path = backup_service.export_backup()
+        except Exception:
+            logger.exception("导出数据备份失败")
+            return jsonify({"error": "导出备份失败，请查看服务日志"}), 500
+        filename = f"llmops-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+        size = path.stat().st_size
+
+        def _stream():
+            # 边读边发，发完再删临时文件：避免把整个备份读进内存，
+            # 也避免 Windows 下文件仍被占用时删除失败
+            try:
+                with open(path, "rb") as f:
+                    while chunk := f.read(64 * 1024):
+                        yield chunk
+            finally:
+                path.unlink(missing_ok=True)
+
+        resp = Response(_stream(), mimetype="application/zip")
+        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["Content-Length"] = str(size)
+        return resp
+
+    def restore_backup(self):
+        """上传备份 zip 并恢复（会覆盖当前全部数据；恢复前自动在服务端留一份当前数据）。"""
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            return jsonify({"error": "请选择备份文件（zip）"}), 400
+        # 先释放当前进程里的向量库客户端，尽量避免恢复时文件被占用
+        self.rag_service.reset_store()
+        try:
+            result = backup_service.restore_backup_stream(upload.stream)
+        except backup_service.BackupError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception:
+            logger.exception("恢复数据备份失败")
+            return jsonify({"error": "恢复备份失败，请查看服务日志"}), 500
+        finally:
+            self.rag_service.reset_store()
+        return jsonify({"ok": True, **result})
 
     # ---------- 审计日志（管理员看全部并按用户筛选；登录用户只能看自己的） ----------
     def list_audit_logs(self):

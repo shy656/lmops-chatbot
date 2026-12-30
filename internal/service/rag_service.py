@@ -127,6 +127,13 @@ class RagService:
                 persist_directory=str(CHROMA_DIR),
             )
 
+    def reset_store(self):
+        """丢弃已打开的向量库客户端（数据恢复后调用，下次使用会重新打开目录）。"""
+        with self._lock:
+            self._store = None
+            self._memory_store = None
+            self._emb_cache.clear()
+
     @staticmethod
     def _doc_where(user_id: int, doc_id: int) -> dict:
         """按文档主键定位向量（不再用 title，同名文档不会互相覆盖/误删）。"""

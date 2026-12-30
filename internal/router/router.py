@@ -38,6 +38,8 @@ class Router:
         bp.add_url_rule("/admin/users", view_func=role_required("admin")(self.data_handler.create_user), methods=["POST"])
         bp.add_url_rule("/admin/users/<int:user_id>", view_func=role_required("admin")(self.data_handler.update_user), methods=["PUT"])
         bp.add_url_rule("/admin/users/<int:user_id>", view_func=role_required("admin")(self.data_handler.delete_user), methods=["DELETE"])
+        bp.add_url_rule("/admin/backup", view_func=role_required("admin")(self.data_handler.download_backup))
+        bp.add_url_rule("/admin/backup/restore", view_func=role_required("admin")(self.data_handler.restore_backup), methods=["POST"])
 
         # 聊天
         bp.add_url_rule("/chat", view_func=self.chat_handler.chat, methods=["POST"])

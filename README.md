@@ -2,13 +2,15 @@
 
 基于 DeepSeek API 的聊天机器人服务，采用分层架构（handler → service）+ `injector` 依赖注入。
 
-主要能力：多轮流式对话、长期记忆、知识库 RAG（向量 + 关键词混合检索，可自动降级）、插件 / MCP 工具调用（ReAct）、内容审核、多用户鉴权与数据隔离、工具调用审计、审计日志保留策略、BYOK（用户自带 DeepSeek Key，可选自带智谱 Key）、个人偏好设置、开放注册与限流、文档/上传配额、账号管理（创建 / 禁用 / 角色 / 重置密码 / 级联删除）。
+主要能力：多轮流式对话、长期记忆、知识库 RAG（向量 + 关键词混合检索，可自动降级）、插件 / MCP 工具调用（ReAct）、内容审核、多用户鉴权与数据隔离、工具调用审计、审计日志保留策略、BYOK（用户自带 DeepSeek Key，可选自带智谱 Key）、个人偏好设置、开放注册与限流、文档/上传配额、账号管理（创建 / 禁用 / 角色 / 重置密码 / 级联删除）、管理员数据备份与恢复。
+
+生产环境默认以 **waitress** 多线程 WSGI 服务器运行（`python app.py`），改密 / 重置密码 / 禁用账号会使旧 token 立即失效（`token_version`）。
 
 ## 目录结构
 
 ```
 llmops/
-├── app.py                          # 项目入口
+├── app.py                          # 项目入口（waitress 多线程 WSGI；FLASK_DEBUG=1 才走 Flask 调试服务器）
 ├── app/http/app.py                 # 构建 Flask 应用（injector 装配、日志、定时清理）
 ├── config/settings.py              # 环境变量配置（读取 .env）
 ├── internal/
@@ -33,6 +35,7 @@ llmops/
 │       ├── llm_factory.py          # 按用户解析 Key 创建模型客户端
 │       ├── rate_limit.py           # 进程内滑动窗口限流（注册/登录/对话）
 │       ├── bootstrap.py            # 按环境变量预置管理员/演示账号
+│       ├── backup_service.py       # 管理员数据备份导出与恢复（数据库快照 + 上传文件 + 向量库）
 │       └── config_service.py       # 平台配置 + 个人偏好的读写与校验
 ├── templates/ static/              # Flask 自带页面（登录 + 会话 + 流式对话）
 ├── storage/                        # 运行时数据（已 gitignore）：SQLite、上传文件、向量库
@@ -57,7 +60,7 @@ env\Scripts\python.exe -m pip install -r requirements.txt
 copy .env.example .env
 #    编辑 .env，至少填入 DEEPSEEK_API_KEY
 
-# 3. 启动服务（默认 http://127.0.0.1:5000）
+# 3. 启动服务（默认 waitress 多线程，http://127.0.0.1:5000）
 env\Scripts\python.exe app.py
 
 # 4. 健康检查
@@ -83,7 +86,8 @@ curl http://127.0.0.1:5000/ping
 | `SECRET_KEY` | 开发默认值 | JWT 签名密钥，生产务必修改 |
 | `TOKEN_EXPIRE_HOURS` | `24` | 登录 token 有效期（小时） |
 | `HOST` / `PORT` | `0.0.0.0` / `5000` | 监听地址和端口 |
-| `FLASK_DEBUG` | `0` | 设为 `1` 开启调试器，生产必须为 0 |
+| `WAITRESS_THREADS` | `8` | waitress 工作线程数（并发请求数上限） |
+| `FLASK_DEBUG` | `0` | 设为 `1` 改用 Flask 开发服务器并开启调试器，生产必须为 0 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `MAX_TOOL_ROUNDS` | `4` | 单次对话最多执行几轮工具调用 |
 | `MAX_HISTORY_MESSAGES` | `40` | 带入上下文的历史消息条数上限 |
@@ -107,6 +111,7 @@ curl http://127.0.0.1:5000/ping
   `X-Auth-Token: <token>`（兼容 `Authorization: Bearer <token>`；云网关会覆盖 `Authorization`，故优先用前者）。
 - **第一个注册的用户自动成为管理员（admin）**，之后注册的都是普通用户（user）。
 - 账号被禁用或删除后，已签发的 token 会立即失效（中间件每次请求都会校验账号存在且启用）。
+- token 携带 `tv`（`token_version`）：自助改密、管理员重置密码、禁用账号都会递增该版本号，使**所有旧 token 立即失效**；自助改密接口会返回当前会话的新 token，其它设备需重新登录。
 - 注册用户名要求：3~32 位，仅支持中文、字母、数字、下划线和连字符；密码要求：≥ 10 位，且同时包含字母和数字。
 - 是否开放公开注册由管理员配置 `allow_register` 运行时控制（默认取 `ALLOW_REGISTER`）；关闭时注册接口返回 403。
 - 限流：注册按 IP / 小时、登录尝试按 IP+用户名 / 15 分钟、对话按用户 / 分钟；超限返回 **429** 并带 `Retry-After` 响应头（提示等待秒数）。
@@ -318,6 +323,15 @@ data: [DONE]
 
 保护规则：管理员不能禁用、降级或删除自己；系统至少保留一个启用的管理员；被禁用或删除的账号登录与已签发 token 立即失效。
 
+### 数据备份与恢复（仅管理员）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/backup` | 导出备份 zip：`manifest.json`（格式版本、导出时间、各表条数）+ `llmops.db`（SQLite 在线备份快照）+ `uploads/` + `chroma/` |
+| POST | `/admin/backup/restore` | 上传备份 zip（multipart 字段 `file`）恢复数据：先校验（zip 结构 / 路径穿越 / 数据库完整性 / 至少一个启用的管理员），再把当前数据另存为 `storage/backups/pre-restore-<时间>.zip`（保留最近 5 份），最后替换数据并执行幂等迁移 |
+
+恢复成功后返回 `{"ok": true, "counts": {...}, "pre_restore_backup": "pre-restore-....zip", "chroma_restored": true}`；若备份包内没有启用管理员、缺表、损坏或来自更高版本会返回 400 且不改动现有数据。恢复后如登录失效请重新登录。
+
 ## 分页约定
 
 - `/audit-logs`、`/audit-logs/me` **始终**返回分页对象：
@@ -334,7 +348,8 @@ data: [DONE]
 - 上传限制：仅 `.pdf/.csv/.txt/.md`；默认单文件 10MB（`max_upload_mb` 可调，应用层硬上限 100MB），按用户子目录 + UUID 存储，删除文档时清理物理文件。
 - 删除用户会级联清理其全部业务数据、上传目录与向量库记录。
 - 用户 API Key 用 Fernet 加密存储，密钥来自 `API_KEY_ENCRYPTION_KEY`（未配置时由 `SECRET_KEY` 派生）；接口与日志都不输出明文。
-- 限流为单进程内存滑动窗口实现（多 worker 时每个进程独立计数）；部署在网关/反向代理后如需按真实客户端 IP 限流，请设 `TRUST_PROXY=1` 并确保代理会覆盖 `X-Forwarded-For`。
+- 限流为单进程内存滑动窗口实现（waitress 单进程多线程下共享同一份计数；多 worker 部署时每个进程独立计数）；部署在网关/反向代理后如需按真实客户端 IP 限流，请设 `TRUST_PROXY=1` 并确保代理会覆盖 `X-Forwarded-For`。
+- 数据备份：管理员可在「设置 → 数据备份与恢复」导出 zip（数据库一致性快照 + 上传文件 + 向量库）。恢复前会先校验备份包并自动保留一份当前数据（`storage/backups/pre-restore-*.zip`，最近 5 份），备份包里没有启用管理员时拒绝恢复，避免把自己锁在外面。
 - `debug` 默认关闭，生产请保持 `FLASK_DEBUG=0` 并修改 `SECRET_KEY`。
 
 ## 评测结果

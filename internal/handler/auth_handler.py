@@ -80,10 +80,11 @@ class AuthHandler:
         old_password = data.get("old_password") or ""
         new_password = data.get("new_password") or ""
         try:
-            self.auth_service.change_password(request.user_id, old_password, new_password)
+            token = self.auth_service.change_password(request.user_id, old_password, new_password)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
-        return jsonify({"ok": True})
+        # 旧 token 已因 token_version 递增而失效，这里返回当前会话的新 token
+        return jsonify({"ok": True, "token": token})
 
     @staticmethod
     def _rate_limited(retry: int, action: str):

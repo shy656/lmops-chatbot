@@ -55,13 +55,21 @@ class AuthService:
         return password
 
     # ---------- JWT ----------
-    def encode_token(self, user_id: int) -> str:
-        """签发 token（含 user_id + 过期时间）。"""
+    def encode_token(self, user_id: int, token_version: int = 0) -> str:
+        """签发 token（含 user_id + token_version + 过期时间）。"""
         payload = {
             "user_id": user_id,
+            "tv": int(token_version or 0),
             "exp": datetime.now(timezone.utc) + timedelta(hours=self.settings.token_expire_hours),
         }
         return jwt.encode(payload, self.settings.secret_key, algorithm="HS256")
+
+    def issue_token(self, user_id: int) -> str:
+        """按数据库中该用户当前的 token_version 签发 token。"""
+        user = storage.get_user_by_id(user_id)
+        if not user:
+            raise ValueError("用户不存在")
+        return self.encode_token(user_id, user.get("token_version") or 0)
 
     def decode_token(self, token: str) -> dict:
         """验证并解析 token，失败抛异常。"""
@@ -99,11 +107,14 @@ class AuthService:
             raise ValueError("用户名或密码错误")
         if not user.get("is_active", 1):
             raise ValueError("账号已被禁用，请联系管理员")
-        return self.encode_token(user["id"])
+        return self.encode_token(user["id"], user.get("token_version") or 0)
 
     # ---------- 密码管理 ----------
-    def change_password(self, user_id: int, old_password: str, new_password: str) -> None:
-        """用户自助修改密码：先验证原密码，再写入新密码哈希。"""
+    def change_password(self, user_id: int, old_password: str, new_password: str) -> str:
+        """用户自助修改密码：先验证原密码，再写入新密码哈希。
+
+        token_version 会 +1，使已签发的旧 token 全部失效；返回给当前会话一个新 token。
+        """
         user = storage.get_user_by_id(user_id)
         if not user:
             raise ValueError("用户不存在")
@@ -111,6 +122,7 @@ class AuthService:
             raise ValueError("原密码错误")
         self.validate_password(new_password)
         storage.update_user_password(user_id, self.hash_password(new_password))
+        return self.issue_token(user_id)
 
     def reset_password(self, user_id: int, new_password: str) -> None:
         """管理员重置指定用户密码。"""

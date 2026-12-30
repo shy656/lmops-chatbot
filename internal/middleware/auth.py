@@ -40,6 +40,9 @@ def authenticate():
         return make_response(jsonify({"error": "账号不存在，请重新登录"}), 401)
     if not user.get("is_active", 1):
         return make_response(jsonify({"error": "账号已被禁用，请联系管理员"}), 401)
+    # 改密 / 重置密码 / 禁用后 token_version 递增，旧 token 立即失效
+    if int(payload.get("tv", 0)) != int(user.get("token_version") or 0):
+        return make_response(jsonify({"error": "登录状态已失效，请重新登录"}), 401)
     request.user_id = user_id
 
     return None

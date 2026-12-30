@@ -73,6 +73,7 @@ def init_db():
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'user',
                 is_active INTEGER NOT NULL DEFAULT 1,
+                token_version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -134,6 +135,7 @@ def init_db():
         _migrate_document_file_path(conn)
         _migrate_audit_deleted_by_user(conn)
         _migrate_users_is_active(conn)
+        _migrate_users_token_version(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO plugins (name, enabled, config) VALUES (?, 1, '{}')",
             [("get_current_time",), ("calculator",), ("random_number",),
@@ -209,6 +211,13 @@ def _migrate_users_is_active(conn):
     cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
     if "is_active" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+
+
+def _migrate_users_token_version(conn):
+    """users 表补 token_version 列：每次改密/重置/重置会话时 +1，旧 JWT 里的 tv 不匹配即失效。"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+    if "token_version" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
 
 
 def _migrate_user_id(conn):
@@ -534,11 +543,15 @@ def list_users():
 
 
 def set_user_active(user_id, active: bool):
+    """启用/禁用账号。禁用时同时递增 token_version，避免重新启用后旧 token 复活。"""
     with db() as conn:
-        cur = conn.execute(
-            "UPDATE users SET is_active = ? WHERE id = ?",
-            (1 if active else 0, user_id),
-        )
+        if active:
+            cur = conn.execute("UPDATE users SET is_active = 1 WHERE id = ?", (user_id,))
+        else:
+            cur = conn.execute(
+                "UPDATE users SET is_active = 0, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
+                (user_id,),
+            )
         return cur.rowcount > 0
 
 
@@ -549,9 +562,11 @@ def set_user_role(user_id, role: str):
 
 
 def update_user_password(user_id, password_hash: str):
+    """更新密码哈希并递增 token_version（已签发的旧 token 立即失效）。"""
     with db() as conn:
         cur = conn.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id)
+            "UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
+            (password_hash, user_id),
         )
         return cur.rowcount > 0
 

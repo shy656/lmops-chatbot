@@ -89,9 +89,9 @@ def test_disable_user_blocks_token_and_login_then_reenable(client, register, log
     r = client.post("/auth/login", json={"username": "bob", "password": "abc1234567"})
     assert r.status_code == 401 and "禁用" in r.get_json()["error"]
 
-    # 重新启用后原 token 可继续使用
+    # 重新启用后旧 token 不会复活（禁用时 token_version 已递增），必须重新登录
     assert client.put(f"/admin/users/{bob_id}", headers=admin, json={"is_active": True}).status_code == 200
-    assert client.get("/auth/me", headers=user).status_code == 200
+    assert client.get("/auth/me", headers=user).status_code == 401
     assert client.post("/auth/login", json={"username": "bob", "password": "abc1234567"}).status_code == 200
 
 
